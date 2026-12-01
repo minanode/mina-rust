@@ -29,12 +29,13 @@ verifier rejected. Produced blocks propose protocol version 4.0.1. See
   verifies each pubsub message whole, from its own commands in wire and arrival
   order, so no message is left with nothing to verify ahead of later ones
   ([#68](https://github.com/minanode/mina-rust/pull/68))
-- **Node**: gossip forwards only the message it verified. A message's attached
-  signing key must be its publisher's, each cached message is named by a digest
-  of its bytes, and a second message under a cached publisher and sequence
-  number is ignored ([#68](https://github.com/minanode/mina-rust/pull/68))
-- **Uptime**: the SNARK work of a report whose block ends in a zkApp command
-  binds the submitter and fee. 0.20.1 to 0.23.0 left that digest at zero, as
+- **Node**: transaction gossip forwards only the message it verified. A gossip
+  message's attached signing key must be its publisher's, each cached message is
+  named by a digest of its bytes, and a second message under a cached publisher
+  and sequence number is ignored
+  ([#68](https://github.com/minanode/mina-rust/pull/68))
+- **Uptime**: a report's SNARK work for a zkApp command binds the submitter and
+  fee. 0.20.1 to 0.23.0 left that digest at zero, as
   OCaml 4.0.3 and 4.0.4 do, and the delegation verifier rejects such a report.
   The release gate no longer accepts it either
   ([#69](https://github.com/minanode/mina-rust/pull/69))
