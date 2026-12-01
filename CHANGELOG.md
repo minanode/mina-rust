@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Block producer**: produced blocks propose protocol version 4.0.1, as OCaml's
+  do after 4.0.4. It counts the producers that check the whole protocol state of
+  the blocks they apply, which this node has done since 0.20.1. The native and
+  the web node's producers propose it, and it activates nothing
+  ([#70](https://github.com/minanode/mina-rust/pull/70))
+
 ### Fixed
 
 - **Node**: a long-running node could stop adding gossiped transactions to its
