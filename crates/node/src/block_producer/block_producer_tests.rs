@@ -15,6 +15,7 @@ use mina_p2p_messages::{bigint::BigInt, v2};
 use redux::{ActionMeta, Dispatcher, EnablingCondition, Timestamp};
 
 use super::{
+    build_unproven_block,
     vrf_evaluator::{EpochFingerprint, VrfWonSlotWithHash},
     BlockProducerAction, BlockProducerConfig, BlockProducerCurrentState, BlockProducerWonSlot,
     BlockProducerWonSlotDiscardReason, BlockWithoutProof,
@@ -346,6 +347,94 @@ fn proving(genesis: &Genesis, now: Timestamp, slot: u32) -> BlockProducerCurrent
         block_hash: genesis.hash.clone(),
         verification_req_id: None,
     }
+}
+
+/// A produced block proposes 4.0.1, as OCaml 4.0.5's blocks do: in the block
+/// that is proved and in its gossiped bytes. The state hash and the peers'
+/// header checks are the ones of a block that proposes nothing.
+#[test]
+fn a_produced_block_proposes_the_built_in_version() {
+    use ledger::BaseLedger;
+    use mina_core::{
+        block::{prevalidate::validate_protocol_versions, BlockWithHash},
+        constants::PROPOSED_PROTOCOL_VERSION,
+    };
+    use mina_p2p_messages::binprot::{BinProtRead, BinProtWrite};
+
+    let version = &PROPOSED_PROTOCOL_VERSION;
+    assert_eq!(
+        (*version.transaction, *version.network, *version.patch),
+        (4, 0, 1)
+    );
+    let genesis = genesis();
+    let slot = 3;
+    let state = node(&genesis, at(genesis.slot_time(slot), 10), &[slot]);
+    let config = state.block_producer.config().unwrap().clone();
+    let won_slot = genesis.won_slot(slot);
+    let diff = genesis.block.body().staged_ledger_diff.clone();
+    // The winner's account, whose timing the builder reads.
+    let winner = ledger::AccountId::new(
+        (&won_slot.delegator.0).try_into().unwrap(),
+        ledger::TokenId::default(),
+    );
+    let mut mask = ledger::Mask::new_unattached(35);
+    let account = ledger::Account::create_with(
+        winner.clone(),
+        ledger::scan_state::currency::Balance::from_u64(1),
+    );
+    mask.get_or_create_account(winner.clone(), account).unwrap();
+    let stake_proof = v2::MinaBaseSparseLedgerBaseStableV2::from(
+        &ledger::sparse_ledger::SparseLedger::of_ledger_subset_exn(mask, &[winner]),
+    );
+    let build = |config: &BlockProducerConfig| {
+        build_unproven_block(
+            &state.config.consensus_constants,
+            config,
+            &won_slot,
+            &[AppliedBlock {
+                block: genesis.block.clone(),
+                just_emitted_a_proof: false,
+            }],
+            &diff,
+            &genesis
+                .block
+                .header()
+                .protocol_state
+                .body
+                .blockchain_state
+                .body_reference,
+            genesis.block.staged_ledger_hashes(),
+            None,
+            &stake_proof,
+        )
+        .unwrap()
+    };
+    let (unproven, hash) = build(&config);
+    assert_eq!(
+        unproven.proposed_protocol_version_opt.as_ref(),
+        Some(version)
+    );
+
+    let silent = BlockProducerConfig {
+        proposed_protocol_version: None,
+        ..config
+    };
+    let (silent, silent_hash) = build(&silent);
+    assert_eq!(silent.proposed_protocol_version_opt, None);
+    assert_eq!(silent_hash, hash);
+
+    let proof = genesis.block.header().protocol_state_proof.clone();
+    let block = unproven.with_hash_and_proof(hash.clone(), proof);
+    let mut bytes = Vec::new();
+    block.block.binprot_write(&mut bytes).unwrap();
+    let received = v2::MinaBlockBlockStableV2::binprot_read(&mut &bytes[..]).unwrap();
+    assert_eq!(
+        received.header.proposed_protocol_version_opt.as_ref(),
+        Some(version)
+    );
+    let received = BlockWithHash::try_new(received.into()).unwrap();
+    assert_eq!(received.hash, hash);
+    validate_protocol_versions(&received).unwrap();
 }
 
 /// A failed block proof discards its won slot (`ProofGenerationFailed`), and the

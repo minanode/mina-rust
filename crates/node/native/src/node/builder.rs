@@ -316,13 +316,7 @@ impl NodeBuilder {
         key: AccountSecretKey,
         provers: Option<BlockProver>,
     ) -> &mut Self {
-        let config = BlockProducerConfig {
-            pub_key: key.public_key().into(),
-            custom_coinbase_receiver: None,
-            proposed_protocol_version: None,
-            block_inject_delay_ms: mina_node::block_producer::default_block_inject_delay_ms(),
-        };
-        self.block_producer = Some(config);
+        self.block_producer = Some(BlockProducerConfig::new(key.public_key().into()));
         self.service.block_producer_init(key, provers);
         self
     }

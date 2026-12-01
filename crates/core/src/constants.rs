@@ -16,6 +16,20 @@ pub const PROTOCOL_VERSION: v2::ProtocolVersionStableV2 = v2::ProtocolVersionSta
     patch: number::Number(0),
 };
 
+/// The version block producers propose in the header of each block they make.
+/// OCaml 4.0.5 proposes 4.0.1 to count the producers that check the whole
+/// protocol state of the blocks they receive
+/// (`transition_frontier::protocol_state::check_protocol_state` here). It is
+/// not covered by the state hash or the block proof. Peers check that its
+/// transaction version is valid; proposing 4.0.1 activates nothing.
+///
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/74d6592934a0f3c05afcb2c5768c1e2b6158ea29/src/lib/node_config/version/node_config_version.ml#L8-L11>
+pub const PROPOSED_PROTOCOL_VERSION: v2::ProtocolVersionStableV2 = v2::ProtocolVersionStableV2 {
+    transaction: number::Number(4),
+    network: number::Number(0),
+    patch: number::Number(1),
+};
+
 pub fn constraint_constants() -> &'static ConstraintConstants {
     RUNTIME_CONSTANTS
         .get()

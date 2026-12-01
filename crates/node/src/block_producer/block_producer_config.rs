@@ -1,3 +1,4 @@
+use mina_core::constants::PROPOSED_PROTOCOL_VERSION;
 use mina_p2p_messages::v2::{NonZeroCurvePoint, ProtocolVersionStableV2};
 use serde::{Deserialize, Serialize};
 
@@ -5,6 +6,9 @@ use serde::{Deserialize, Serialize};
 pub struct BlockProducerConfig {
     pub pub_key: NonZeroCurvePoint,
     pub custom_coinbase_receiver: Option<NonZeroCurvePoint>,
+    /// Put in the header of each produced block; `None` proposes nothing.
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/74d6592934a0f3c05afcb2c5768c1e2b6158ea29/src/lib/block_producer/block_producer.ml#L889-L895>
     pub proposed_protocol_version: Option<ProtocolVersionStableV2>,
     #[serde(
         default = "default_block_inject_delay_ms",
@@ -38,7 +42,7 @@ impl BlockProducerConfig {
         Self {
             pub_key,
             custom_coinbase_receiver: None,
-            proposed_protocol_version: None,
+            proposed_protocol_version: Some(PROPOSED_PROTOCOL_VERSION),
             block_inject_delay_ms: default_block_inject_delay_ms(),
         }
     }
