@@ -126,9 +126,9 @@ digest binds the submitter and the fee, as ordinary coinbase and payment work
 does.
 
 0.20.1 to 0.23.0 left that digest at zero, as OCaml 4.0.3 and 4.0.4 do. The
-[delegation verifier][zkapp-verifier] rejects a report with such work. The
-service still answers HTTP 200, so the node's log doesn't show it. Upgrade a
-node that reports uptime.
+[delegation verifier][zkapp-verifier] rejects a report with such work. It runs
+after the service has answered, so the node's log can show HTTP 200 for a report
+that is rejected later. Upgrade a node that reports uptime.
 
 The
 [uptime release note](https://github.com/minanode/mina-rust/blob/develop/docs/release/uptime-reporting.md)

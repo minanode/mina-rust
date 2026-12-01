@@ -2499,7 +2499,10 @@ async fn uptime_prover_recovers_after_a_panicking_proof() {
 
 /// Prove a real devnet zkApp job with the fee and submitter of an OCaml
 /// capture. The capture's digest, for ordinary work, must bind the segment
-/// too. `MINA_UPTIME_ZKAPP_OUTPUT`, if set, receives the `Proof_data`.
+/// too, and the proof must be the last segment's, not the whole command's.
+/// `MINA_UPTIME_ZKAPP_REFERENCE`, if set, is the `Proof_data` of OCaml's uptime
+/// path for this job: but for the digest, the statements must be equal.
+/// `MINA_UPTIME_ZKAPP_OUTPUT`, if set, receives ours.
 #[test]
 #[ignore = "full zkApp proving; run alone with ledger/embedded-circuits"]
 fn uptime_zkapp_binds_submitter() {
@@ -2521,6 +2524,7 @@ fn uptime_zkapp_binds_submitter() {
         v2::TransactionWitnessStableV2,
     ) = BinProtRead::binprot_read(&mut &bytes[..]).unwrap();
     let target = statement.target.second_pass_ledger.clone();
+    let job = Statement::<()>::try_from(&statement).unwrap();
     let spec = v2::SnarkWorkerWorkerRpcsVersionedGetWorkV2TResponseA0Single::Transition(
         v2::MinaStateSnarkedLedgerStateStableV2(statement),
         witness,
@@ -2547,6 +2551,18 @@ fn uptime_zkapp_binds_submitter() {
         let statement = Statement::<SokDigest>::try_from(&proof.0.statement).unwrap();
         assert_eq!(statement.sok_digest, message.digest());
         assert_ne!(statement.sok_digest, SokDigest::default());
+        // The command's merged proof starts at an empty local state. Its last
+        // segment starts inside the command and ends where the command does.
+        let segment = statement.clone().without_digest();
+        assert_ne!(segment, job);
+        assert_ne!(segment.source.local_state, job.source.local_state);
+        assert_eq!(segment.target.local_state, job.target.local_state);
+        if let Some(reference) = std::env::var_os("MINA_UPTIME_ZKAPP_REFERENCE") {
+            let ocaml =
+                ProofData::binprot_read(&mut std::fs::File::open(reference).unwrap()).unwrap();
+            let ocaml = Statement::<SokDigest>::try_from(&ocaml.proof.0.statement).unwrap();
+            assert_eq!(segment, ocaml.without_digest());
+        }
         assert!(verify_transaction([(&statement, &*proof.0.proof.get().unwrap())],
             &verifier, &ledger::verifier::get_srs::<mina_curves::pasta::Fp>()));
         let data = ProofData { proof, proof_time, snark_work_fee: expected.snark_work_fee };

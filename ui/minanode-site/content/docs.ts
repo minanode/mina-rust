@@ -421,6 +421,6 @@ export const uptime = {
   },
   zkapp: {
     claim: "C122",
-    text: "From 0.23.1, zkApp uptime work binds the submitter and fee, as the delegation verifier requires. 0.20.1 to 0.23.0 left that digest at zero, as OCaml 4.0.3 and 4.0.4 do, and the verifier rejects those reports. The service answers HTTP 200 either way.",
+    text: "From 0.23.1, zkApp uptime work binds the submitter and fee, as the delegation verifier requires. 0.20.1 to 0.23.0 left that digest at zero, as OCaml 4.0.3 and 4.0.4 do, and the verifier rejects those reports. It runs after the service has answered, so a rejected report can still show HTTP 200.",
   },
 };

@@ -483,6 +483,16 @@ fn uptime_segment_ends_at_the_ledger_and_binds_the_sok_message() {
             select_terminal_segment(segments(), other, message.digest()).is_none(),
             "{name}"
         );
+
+        // Two segments ending at the ledger: the first one, as OCaml's `find`.
+        let mut twice: Vec<_> = segments()
+            .into_iter()
+            .enumerate()
+            .map(|(index, (_, spec, statement))| (index, spec, statement))
+            .collect();
+        twice[0].2.target.second_pass_ledger = target;
+        let (index, _, _) = select_terminal_segment(twice, target, message.digest()).unwrap();
+        assert_eq!(index, 0, "{name}");
     }
 }
 
