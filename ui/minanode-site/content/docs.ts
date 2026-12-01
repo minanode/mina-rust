@@ -421,6 +421,6 @@ export const uptime = {
   },
   zkapp: {
     claim: "C122",
-    text: "OCaml and Rust both send terminal zkApp work with a zero SOK digest. OCaml's delegation verifier rejects its binding to the submitter and fee. Local verification does not establish that the live service accepts it.",
+    text: "From 0.23.1, zkApp uptime work binds the submitter and fee, as the delegation verifier requires. 0.20.1 to 0.23.0 left that digest at zero, as OCaml 4.0.3 and 4.0.4 do, and the verifier rejects those reports. The service answers HTTP 200 either way.",
   },
 };

@@ -741,7 +741,8 @@ the upstream code.
 ### C122 Uptime zkApp limitation
 
 - Page: Produce blocks, delegation program uptime.
-- Says: both implementations preserve zero SOK and the verifier rejects it.
+- Says: 0.23.1 binds zkApp work to the submitter and fee; 0.20.1 to 0.23.0 and
+  OCaml 4.0.3 and 4.0.4 do not, and the verifier rejects that work.
 - Sources: `coordinator: private uptime release-gate evidence (UPTIME-0201D)`
 - Figures: none.
 - Caveat kept: no claim of live service acceptance.

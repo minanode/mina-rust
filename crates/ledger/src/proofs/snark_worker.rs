@@ -298,7 +298,7 @@ pub fn uptime_target_matches(single: &SingleSpec, target: &v2::LedgerHash) -> bo
 }
 
 /// Prove uptime work, which differs from ordinary work for zkApps: only
-/// the first segment ending at `target` is proved, with its original SOK.
+/// the first segment ending at `target` is proved. Both kinds bind `message`.
 /// Runtime excludes circuit loading and (for zkApps) segment extraction.
 /// OCaml: <https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/lib/uptime_service/uptime_snark_worker.ml#L11-L112>
 pub fn prove_uptime(
@@ -317,6 +317,7 @@ pub fn prove_uptime(
                 &statement.0,
                 witness,
                 target,
+                message,
                 provers.zkapp()?,
             );
         }

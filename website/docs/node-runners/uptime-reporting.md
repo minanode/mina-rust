@@ -119,21 +119,16 @@ the producer. These are circuit-loading measurements; allow additional memory
 for proving and the node's normal work. Existing SNARK-worker circuits are
 shared when already loaded.
 
-### zkApp limitation
+### zkApp work
 
-The zkApp path proves the first segment ending at the block's ledger and keeps
-its all-zero SOK digest, exactly as OCaml 4.0.3/4.0.4 does. This is a known
-upstream issue: the [uptime worker][zkapp-worker] leaves the digest at zero,
-which its own [delegation verifier][zkapp-verifier] rejects. We will follow
-upstream's fix. Ordinary coinbase and payment work still binds the submitter and
-fee normally.
+The zkApp path proves the first segment ending at the block's ledger. Its SOK
+digest binds the submitter and the fee, as ordinary coinbase and payment work
+does.
 
-The local release gate records an exception only for zero-SOK work whose decoded
-statement identifies an active zkApp execution ending in empty local state. It
-still verifies the block, exact work encoding, ledger target and outer
-signature. Other SOK mismatches and ambiguous statements fail. The exception
-preserves the reference rejection; it is not a claim of full work verification
-or service acceptance.
+0.20.1 to 0.23.0 left that digest at zero, as OCaml 4.0.3 and 4.0.4 do. The
+[delegation verifier][zkapp-verifier] rejects a report with such work. The
+service still answers HTTP 200, so the node's log doesn't show it. Upgrade a
+node that reports uptime.
 
 The
 [uptime release note](https://github.com/minanode/mina-rust/blob/develop/docs/release/uptime-reporting.md)
@@ -236,7 +231,5 @@ or query strings. The route is on the private HTTP router only: a node started
 with `--public-graphql` doesn't serve it. The node's log has a line for each
 attempt and outcome, with kind `Reporting`.
 
-[zkapp-worker]:
-  https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/lib/uptime_service/uptime_snark_worker.ml#L86-L112
 [zkapp-verifier]:
   https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/app/delegation_verify/delegation_verify.ml#L94-L123

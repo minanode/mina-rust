@@ -2497,11 +2497,12 @@ async fn uptime_prover_recovers_after_a_panicking_proof() {
     assert_eq!(verifier::prover_srs_rebuilds(), rebuilds + 1);
 }
 
-/// Reproduce the uptime-only zero-SOK path with the same public witness as
-/// the OCaml helper. The helper's output is an independent expected value.
+/// Prove a real devnet zkApp job with the fee and submitter of an OCaml
+/// capture. The capture's digest, for ordinary work, must bind the segment
+/// too. `MINA_UPTIME_ZKAPP_OUTPUT`, if set, receives the `Proof_data`.
 #[test]
-#[ignore = "full zkApp proving; requires OCaml reference Proof_data"]
-fn uptime_zkapp_matches_ocaml_terminal_segment() {
+#[ignore = "full zkApp proving; run alone with ledger/embedded-circuits"]
+fn uptime_zkapp_binds_submitter() {
     use ledger::{
         proofs::{
             snark_worker::{prove_uptime, WorkProvers},
@@ -2512,8 +2513,7 @@ fn uptime_zkapp_matches_ocaml_terminal_segment() {
     };
     use mina_p2p_messages::binprot::{BinProtRead, BinProtWrite};
     mina_core::NetworkConfig::init("devnet").unwrap();
-    let reference = std::env::var_os("MINA_UPTIME_ZKAPP_REFERENCE").expect("OCaml Proof_data");
-    let expected = ProofData::binprot_read(&mut std::fs::File::open(reference).unwrap()).unwrap();
+    let expected = FullProof::load(FULL_PROOFS[0]).proof_data();
     let bytes =
         include_bytes!("../../../../ledger/src/proofs/data/mesa_devnet_zkapp_signed_base_job.bin");
     let (statement, witness): (
@@ -2539,16 +2539,21 @@ fn uptime_zkapp_matches_ocaml_terminal_segment() {
         let verifier = TransactionVerifier::make();
         let provers = WorkProvers::make(Some(verifier.clone())).unwrap();
         let (proof, proof_time) = prove_uptime(&spec, &target, &message, &provers).unwrap();
-        assert_eq!(proof.0.statement, expected.proof.0.statement);
+        assert_eq!(proof.0.statement.target.second_pass_ledger, target);
+        assert_eq!(
+            proof.0.statement.sok_digest,
+            expected.proof.0.statement.sok_digest
+        );
         let statement = Statement::<SokDigest>::try_from(&proof.0.statement).unwrap();
-        assert_eq!(statement.sok_digest, SokDigest::default());
-        assert_ne!(statement.sok_digest, message.digest());
+        assert_eq!(statement.sok_digest, message.digest());
+        assert_ne!(statement.sok_digest, SokDigest::default());
         assert!(verify_transaction([(&statement, &*proof.0.proof.get().unwrap())],
             &verifier, &ledger::verifier::get_srs::<mina_curves::pasta::Fp>()));
         let data = ProofData { proof, proof_time, snark_work_fee: expected.snark_work_fee };
-        let output = std::env::var_os("MINA_UPTIME_ZKAPP_OUTPUT").expect("output Proof_data");
-        data.binprot_write(&mut std::fs::File::create(output).unwrap()).unwrap();
-        eprintln!("zkApp terminal statement matches OCaml; proof verified; zero SOK; proof_seconds={proof_time}");
+        if let Some(output) = std::env::var_os("MINA_UPTIME_ZKAPP_OUTPUT") {
+            data.binprot_write(&mut std::fs::File::create(output).unwrap()).unwrap();
+        }
+        eprintln!("zkApp terminal proof verified; SOK matches the OCaml capture; proof_seconds={proof_time}");
     });
 }
 
