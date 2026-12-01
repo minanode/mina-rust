@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-01
+
+0.23.1 fixes a bug that stopped a long-running node from adding gossiped
+transactions to its pool, and uptime reports with zkApp work that the delegation
+verifier rejected. Produced blocks propose protocol version 4.0.1. See
+[the release notes](docs/release/0.23.1.md).
+
 ### Changed
 
 - **Block producer**: produced blocks propose protocol version 4.0.1, as OCaml's
