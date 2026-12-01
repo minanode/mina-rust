@@ -48,14 +48,13 @@ def check_status(status):
         raise RuntimeError("unexpected additional reporter")
 
 
-def verify_reports(reports, inspect, verifier, output, env, log, network="devnet", binary=None):
+def verify_reports(reports, inspect, verifier, output, env, log, network="devnet"):
     # -E prevents PYTHONOPTIMIZE from disabling the reference harness checks.
     run(sys.executable, "-E", "-B", str(ROOT / "tools/uptime-fixtures/verify_reports.py"),
         "--reports", str(reports), "--inspect", str(inspect),
         "--verifier", str(verifier), "--network", network,
         "--config", str(ROOT / f"tools/uptime-fixtures/full-proof/{network}-config.json"),
-        "--output", str(output), "--check-http-signatures", "--allow-zero-sok-zkapp",
-        *(["--work-verifier-binary", str(binary)] if binary is not None else []),
+        "--output", str(output), "--check-http-signatures",
         env=env, stdout=log, stderr=log)
 
 
@@ -183,7 +182,7 @@ def main():
     minimum_free = shutil.disk_usage(output).free
     result = {"passed": False, "unit": unit, "interval_seconds": INTERVAL,
               "network": args.network, "phases": [],
-              "mode": "smoke" if args.smoke else "release", "exceptions": []}
+              "mode": "smoke" if args.smoke else "release"}
 
     def interrupted(signum, frame):
         raise RuntimeError(f"gate interrupted by signal {signum}")
@@ -281,9 +280,8 @@ def main():
         verify_env = dict(os.environ, MINA_PROFILE=args.network, TMPDIR=str(output / "tmp"))
         with (output / "verification.log").open("w") as log:
             verify_reports(output / "reports", args.inspect, args.verifier,
-                           output / "verification", verify_env, log, args.network, args.binary)
+                           output / "verification", verify_env, log, args.network)
         decoded = json.loads((output / "verification/decoded.json").read_text())
-        result["exceptions"] = json.loads((output / "verification/results.json").read_text())["exceptions"]
         check_report_heights(decoded, genesis_height(args.network))
         result["no_genesis_reports"] = True
         result["frontier_restored"] = restore_seen
@@ -301,9 +299,7 @@ def main():
             private.unlink(missing_ok=True)
         result["minimum_free_bytes"] = minimum_free
         (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(f"PASS ({result['mode']}): {len(reports)} reports; "
-          f"{len(result['exceptions'])} evidenced OCaml zero-SOK exceptions; "
-          "all other reports fully verified")
+    print(f"PASS ({result['mode']}): {len(reports)} reports, all fully verified")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,6 @@
 """Gate boundary checks; no node, keys or network are used."""
 
 import argparse
-import copy
 import importlib.util
 import json
 import io
@@ -115,14 +114,14 @@ for row in json.load(sys.stdin):
         self.assertFalse(gate.report_window([1], 100, 100))
 
     @staticmethod
-    def sok_inspection(zkapp=True, zero=True):
+    def sok_inspection(zkapp=True, zero=True, matches=False):
         # Synthetic policy controls based on independently decoded OCaml
         # fields. These are not captured signed zkApp reports or proof tests.
         capture = gate.ROOT / "tools/uptime-fixtures/full-proof/devnet-581348-coinbase/decoded.json"
         inspection = json.loads(capture.read_text())
         inspection["http_signature_valid"] = True
         work = inspection["snark_work"]
-        work.update(sok_matches=False, sok_is_default=zero,
+        work.update(sok_matches=matches, sok_is_default=zero,
                     proof_sok_digest_hex=("00" if zero else "11") * 32)
         if zkapp:
             local = work["statement"]["source"]["local_state"]
@@ -130,9 +129,7 @@ for row in json.load(sys.stdin):
                          full_transaction_commitment="0x02")
         return inspection
 
-    def verify_policy_control(self, inspection, *, network="devnet",
-                              work_error="proof's sok message digest does not match the sok message",
-                              block_error=None, valid_work_proof=True):
+    def verify_policy_control(self, inspection, *, network="devnet", error=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             reports = root / "reports"
@@ -146,84 +143,51 @@ for row in json.load(sys.stdin):
             inspect.chmod(0o700)
             verifier = root / "verifier"
             verifier.write_text("#!/usr/bin/python3\nimport json,sys\n" +
-                "work_error=" + repr(work_error) + "\nblock_error=" + repr(block_error) + "\n" +
-                "height=" + repr(inspection["height"]) + "\n" + '''
+                "error=" + repr(error) + "\nheight=" + repr(inspection["height"]) + "\n" + '''
 for row in json.load(sys.stdin):
-    error = work_error if row["snark_work"] is not None else block_error
     row.update(verified=True, validation_error=error,
                state_hash=None if error else row["block_hash"], height=None if error else height,
                parent=None, slot=None)
     print(json.dumps(row))
 ''')
             verifier.chmod(0o700)
-            work_verifier = root / "mina"
-            work_verifier.write_text("#!/usr/bin/python3\nimport sys\n" +
-                                     ("print('uptime work proof verified')\n" if valid_work_proof else "sys.exit(1)\n"))
-            work_verifier.chmod(0o700)
             output = root / "output"
             with (root / "log").open("w") as log:
                 gate.verify_reports(reports, inspect, verifier, output,
                                     dict(os.environ, MINA_PROFILE=network, TMPDIR=str(root),
-                                         PYTHONOPTIMIZE="1"), log, network, work_verifier)
+                                         PYTHONOPTIMIZE="1"), log, network)
             return json.loads((output / "results.json").read_text())
 
-    def test_zero_sok_terminal_zkapp_is_accepted_and_recorded_on_both_networks(self):
+    def test_bound_work_of_either_kind_passes_on_both_networks(self):
         for network in ("devnet", "mainnet"):
-            with self.subTest(network=network):
-                result = self.verify_policy_control(self.sok_inspection(), network=network)
-                self.assertEqual(len(result["results"]), 2)
-                self.assertEqual(len(result["exceptions"]), 1)
-                exception = result["exceptions"][0]
-                self.assertEqual(exception["classification"], "decoded_work_statement")
-                self.assertTrue(exception["block_verified"])
-                self.assertTrue(exception["http_signature_verified"])
-                self.assertTrue(exception["work_proof_verified"])
-                self.assertFalse(exception["work_and_sok_fully_verified"])
-                self.assertEqual(exception["case"], "report.json")
+            for zkapp in (True, False):
+                with self.subTest(network=network, zkapp=zkapp):
+                    inspection = self.sok_inspection(zkapp=zkapp, zero=False, matches=True)
+                    result = self.verify_policy_control(inspection, network=network)
+                    self.assertEqual(len(result["results"]), 1)
 
-    def test_zero_sok_ordinary_job_is_rejected_despite_a_claimed_zkapp_label(self):
-        inspection = self.sok_inspection(zkapp=False)
-        inspection["zkapp"] = True
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.verify_policy_control(inspection)
+    def test_unbound_work_of_either_kind_fails(self):
+        # The verifier accepts here, so only the decoded digest can fail.
+        for zkapp in (True, False):
+            for zero in (True, False):
+                with self.subTest(zkapp=zkapp, zero=zero):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.verify_policy_control(self.sok_inspection(zkapp=zkapp, zero=zero))
 
-    def test_wrong_submitter_nonzero_sok_is_rejected(self):
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.verify_policy_control(self.sok_inspection(zero=False))
-
-    def test_nonterminal_or_ambiguous_zero_sok_work_is_rejected(self):
-        for nonterminal in (True, False):
-            inspection = self.sok_inspection()
-            statement = inspection["snark_work"]["statement"]
-            if nonterminal:
-                statement["target"]["local_state"] = copy.deepcopy(statement["source"]["local_state"])
-            else:
-                statement["source"]["local_state"] = copy.deepcopy(statement["target"]["local_state"])
+    def test_any_verifier_rejection_fails(self):
+        inspection = self.sok_inspection(zero=False, matches=True)
+        for error in ("proof's sok message digest does not match the sok message",
+                      "bad blockchain proof"):
             with self.assertRaises(subprocess.CalledProcessError):
-                self.verify_policy_control(inspection)
+                self.verify_policy_control(inspection, error=error)
 
-    def test_zkapp_exception_cannot_mask_a_bad_block_or_other_verifier_error(self):
-        for errors in ({"block_error": "bad blockchain proof"}, {"work_error": "other error"},
-                       {"valid_work_proof": False}):
-            with self.assertRaises(subprocess.CalledProcessError):
-                self.verify_policy_control(self.sok_inspection(), **errors)
-
-    def test_zkapp_exception_still_requires_signature_roundtrips_and_target(self):
+    def test_bound_work_still_requires_signature_roundtrips_and_target(self):
         for field in ("http_signature_valid", "block_roundtrip_exact", "roundtrip_exact", "target_matches_block"):
-            inspection = self.sok_inspection()
+            inspection = self.sok_inspection(zero=False, matches=True)
             owner = inspection if field in inspection else inspection["snark_work"]
             owner[field] = False
             with self.assertRaises(subprocess.CalledProcessError):
                 self.verify_policy_control(inspection)
-
-    def test_bound_work_still_requires_full_verification(self):
-        inspection = self.sok_inspection(zkapp=False, zero=False)
-        inspection["snark_work"]["sok_matches"] = True
-        accepted = self.verify_policy_control(inspection, work_error=None)
-        self.assertEqual(accepted["exceptions"], [])
-        self.assertEqual(len(accepted["results"]), 1)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.verify_policy_control(inspection, work_error="bad work proof")
 
     def test_genesis_and_pre_fork_reports_fail_the_gate(self):
         for height in (1, 545433, 545434):

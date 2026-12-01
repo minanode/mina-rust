@@ -91,8 +91,8 @@ fn verify_uptime_work(path: &std::path::Path) -> anyhow::Result<()> {
         .tempdir_in(parent)
         .with_context(|| format!("cannot create a diagnostics directory next to {shown}"))?;
     mina_core::set_work_dir(diagnostics.path().to_path_buf());
-    // Verify the proof under its original digest, including OCaml's zero SOK.
-    // The gate separately checks whether that digest is eligible for exception.
+    // Verify the proof under the digest in its own statement. Whether that is
+    // the submitter's digest is for the delegation verifier to check.
     anyhow::ensure!(
         verify_transaction(
             [(&statement, &*proof)],
