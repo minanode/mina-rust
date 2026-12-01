@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signing key must be its publisher's, each cached message is named by a digest
   of its bytes, and a second message under a cached publisher and sequence
   number is ignored ([#68](https://github.com/minanode/mina-rust/pull/68))
+- **Uptime**: the SNARK work of a report whose block ends in a zkApp command
+  binds the submitter and fee. 0.20.1 to 0.23.0 left that digest at zero, as
+  OCaml 4.0.3 and 4.0.4 do, and the delegation verifier rejects such a report.
+  The release gate no longer accepts it either
+  ([#69](https://github.com/minanode/mina-rust/pull/69))
 
 ## [0.23.0] - 2026-11-20
 
