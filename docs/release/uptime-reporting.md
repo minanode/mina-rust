@@ -109,34 +109,18 @@ These differences do not change the signed report format.
 - Rust adds environment-variable aliases and a disk-only dry run for operation
   and local verification. OCaml has no equivalent dry-run option.
 
-## zkApp limitation
+## zkApp work
 
-Rust preserves OCaml 4.0.3/4.0.4's all-zero SOK digest when proving the selected
-terminal zkApp segment. This is OCaml-identical behavior, including a known
-upstream issue: the [uptime worker][partitioned-worker] passes the segment
-statement without binding `Sok_message(fee, submitter)`, and its own [delegation
-verifier][sok] rejects that binding. The [4.0.4 worker][worker-404] and
-[verifier][sok-404] have the same behavior. We will follow upstream's fix.
-Ordinary transaction work still binds its fee and submitter normally.
+Rust binds `Sok_message(fee, submitter)` into the proof of the selected terminal
+zkApp segment, as it does for ordinary work. The delegation verifier [requires
+it][sok].
 
-The local gate makes a narrow, recorded exception for an exactly zero digest
-only when OCaml's decoded work statement proves an active zkApp execution ending
-in canonical empty local state. Nonzero SOK mismatches, ordinary jobs,
-nonterminal segments and ambiguous empty-to-empty statements fail. A node's
-job-kind label is not evidence for the exception.
-
-The original signed report must pass block/work round-trip, target/block
-equality and HTTP-signature checks. The gate also verifies the work proof
-cryptographically under its original zero digest with the tested node binary; a
-forged terminal statement cannot obtain the exception. Its full verifier result
-must be exactly the known SOK rejection. OCaml checks the block before SOK, but
-does not retain populated block-result fields after that rejection. The gate
-separately verifies the same block without work for an explicit positive
-receipt. This derived verifier input is not a report or a service submission.
-Each exception records its statement hash and both verifier cases. It does not
-claim that the work and SOK passed full delegation verification. Every other
-report must pass full verification. Service acceptance and enrollment remain
-separate questions.
+0.20.1 to 0.23.0 left that digest at zero, as OCaml 4.0.3 and 4.0.4 do. Their
+[uptime worker][worker-404] never receives the SOK message, so the verifier
+rejects every report whose work is a zkApp segment. Upstream's [worker
+fix][worker-fix] follows 4.0.4. Segment selection, the ledger target, the
+circuit and the report encoding are the same before and after it. The digest is
+set before proving and checked again before submission.
 
 ## Local release gate
 
@@ -164,11 +148,10 @@ remain usable for the default devnet gate. Select the assigned ports with
 
 The gate waits for at least three reports and two full 450-second intervals
 after the first report. It stops its unit before verifying every saved file.
-OCaml checks blockchain proofs and HTTP signatures for every report, and full
-work/SOK verification for every report outside the narrow zkApp exception above.
-At least one report must contain work. All other rejections fail the gate.
-Investigate a failure; do not discard failing files to make a run pass. The
-default total node timeout is 2,400 seconds.
+OCaml checks blockchain proofs, HTTP signatures, work proofs and SOK digests for
+every report. At least one report must contain work. Any rejection fails the
+gate. Investigate a failure; do not discard failing files to make a run pass.
+The default total node timeout is 2,400 seconds.
 
 The result records binary provenance, report hashes, runtime and minimum free
 space. Verifier receipts remain beside it. The private submitter and password
@@ -233,9 +216,7 @@ approval for the specific run.
   https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/lib/uptime_service/uptime_service.ml#L203-L245
 [frontier-router]:
   https://github.com/MinaProtocol/mina/blob/73134bfd3a43c3f4d8ee564b3d04a0c6ed2e0b3c/src/lib/transition_router/transition_router.ml#L370-L497
-[partitioned-worker]:
-  https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/lib/uptime_service/uptime_snark_worker.ml#L86-L112
 [worker-404]:
   https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/lib/uptime_service/uptime_snark_worker.ml#L86-L112
-[sok-404]:
-  https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/app/delegation_verify/delegation_verify.ml#L94-L123
+[worker-fix]:
+  https://github.com/MinaProtocol/mina/blob/c00c2975bc875152ad01168d671f7269c6d19297/src/lib/uptime_service/uptime_snark_worker.ml#L11-L28

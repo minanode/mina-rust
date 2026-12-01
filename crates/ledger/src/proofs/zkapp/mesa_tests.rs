@@ -436,6 +436,66 @@ fn mesa_zkapp_fixtures_are_their_shapes() {
     }
 }
 
+/// Uptime work for a zkApp job is its last segment, the one ending at the
+/// job's ledger, with the digest of OCaml's work for the job's sok message in
+/// its statement and nothing else changed. The segments come without one. No
+/// blobs needed.
+#[test]
+fn uptime_segment_ends_at_the_ledger_and_binds_the_sok_message() {
+    for (name, job, work) in [
+        ("devnet proved", DEVNET_PROVED, DEVNET_PROVED_WORK),
+        ("devnet signed", DEVNET_SIGNED, DEVNET_SIGNED_WORK),
+        (
+            "devnet proved, 2^16 domain",
+            DEVNET_PROVED_DOMAIN16,
+            DEVNET_PROVED_DOMAIN16_WORK,
+        ),
+    ] {
+        let (statement, tx_witness) = fixture(job);
+        let (message, proof) = ocaml_work(work);
+        let ocaml = Statement::<SokDigest>::try_from(&proof.0.statement).unwrap();
+        let zkapp_command = zkapp_command_of_witness(&tx_witness).unwrap();
+        let target = statement.target.second_pass_ledger.to_field().unwrap();
+        let segments = || {
+            zkapp_command_segments(&statement, &tx_witness, &zkapp_command)
+                .unwrap()
+                .into_iter()
+                .map(|(_, spec, statement)| ((), spec, statement))
+                .collect::<Vec<_>>()
+        };
+        let default = SokDigest::default();
+        assert!(segments().len() > 1, "{name}");
+        assert!(
+            segments().iter().all(|(_, _, s)| s.sok_digest == default),
+            "{name}"
+        );
+        let (_, _, last) = segments().pop().unwrap();
+
+        let (_, _, selected) =
+            select_terminal_segment(segments(), target, message.digest()).unwrap();
+        assert_eq!(selected.target.second_pass_ledger, target, "{name}");
+        assert_eq!(selected.sok_digest, ocaml.sok_digest, "{name}");
+        assert_ne!(selected.sok_digest, default, "{name}");
+        assert_eq!(selected.without_digest(), last.without_digest(), "{name}");
+
+        let other = Fp::from(1u64);
+        assert!(
+            select_terminal_segment(segments(), other, message.digest()).is_none(),
+            "{name}"
+        );
+
+        // Two segments ending at the ledger: the first one, as OCaml's `find`.
+        let mut twice: Vec<_> = segments()
+            .into_iter()
+            .enumerate()
+            .map(|(index, (_, spec, statement))| (index, spec, statement))
+            .collect();
+        twice[0].2.target.second_pass_ledger = target;
+        let (index, _, _) = select_terminal_segment(twice, target, message.digest()).unwrap();
+        assert_eq!(index, 0, "{name}");
+    }
+}
+
 /// Mainnet 548945: a fee payer and a signed account update in an
 /// `opt_signed-opt_signed` segment, an unauthorised one in `opt_signed`.
 #[test]

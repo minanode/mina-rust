@@ -202,9 +202,9 @@ impl UptimeProver for NativeUptimeProver {
     }
 }
 
-/// Prove the frozen witness and verify the result before encoding it. zkApp
-/// uptime preserves OCaml's zero SOK; verification here checks the proof of
-/// that statement, not the delegation service's separate fee/SOK policy.
+/// Prove the frozen witness and verify the result before encoding it. Both
+/// kinds of work must carry the digest of the request's fee and submitter, the
+/// one the delegation verifier recomputes.
 pub fn prove_request(
     request: &UptimeProofRequest,
     provers: &WorkProvers,
@@ -246,13 +246,8 @@ pub fn prove_request(
                 "uptime proof statement differs from job");
         }
     }
-    let digest = if zkapp {
-        SokDigest::default()
-    } else {
-        message.digest()
-    };
     anyhow::ensure!(
-        statement.sok_digest == digest,
+        statement.sok_digest == message.digest(),
         "uptime proof SOK differs from request"
     );
     let raw_proof = proof
