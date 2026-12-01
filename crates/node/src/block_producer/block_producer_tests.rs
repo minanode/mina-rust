@@ -354,6 +354,7 @@ fn proving(genesis: &Genesis, now: Timestamp, slot: u32) -> BlockProducerCurrent
 /// header checks are the ones of a block that proposes nothing.
 #[test]
 fn a_produced_block_proposes_the_built_in_version() {
+    use ledger::BaseLedger;
     use mina_core::{
         block::{prevalidate::validate_protocol_versions, BlockWithHash},
         constants::PROPOSED_PROTOCOL_VERSION,
