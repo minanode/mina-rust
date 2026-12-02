@@ -41,12 +41,12 @@ the subject of the private measurement; they do not link to unavailable files.
 
 - Page: home and Docs overview badges, Open Graph image; the beta sentence under
   the Docs overview lead.
-- Says: "0.23.0 beta"; Open Graph adds "available now". The Docs overview adds
-  "0.23.0 is a beta release. Expect changes before it is ready for production."
+- Says: "0.23.1 beta"; Open Graph adds "available now". The Docs overview adds
+  "0.23.1 is a beta release. Expect changes before it is ready for production."
   The site header carries a "Beta" badge with no claim id.
 - Sources: `coordinator: DOCS-V launch copy, 2026-10-24`,
   `coordinator: SITE-BETA, 2026-10-26`
-- Figures: `0.23.0`
+- Figures: `0.23.1`
 - Caveat kept: the release was published on 21 November 2026 (C69). The beta
   sentence is the site's one beta warning and appears on the Docs overview only.
   One beta label covers mainnet and devnet: until 21 November 2026 the badge
@@ -304,11 +304,11 @@ the subject of the private measurement; they do not link to unavailable files.
 ### C50 Release state
 
 - Page: home, "Get started" and the four build cards.
-- Says: "Run 0.23.0 beta"; download the archive or run the Docker image, then
+- Says: "Run 0.23.1 beta"; download the archive or run the Docker image, then
   open the dashboard. The web node card links to minaweb.org and the web archive
   (C83); the source card describes building from public source.
 - Sources: `coordinator: DOCS-V launch copy, 2026-10-24`
-- Figures: `0.23.0`
+- Figures: `0.23.1`
 - Caveat kept: the release and its archives are published (C69). The browser
   build is separate.
 
@@ -474,12 +474,12 @@ condition or caveat changed.
 ### C69 Release archives and URLs
 
 - Page: Quickstart download step; Install archive list and release notes.
-- Says: Linux x86-64 and ARM64 archives for 0.23.0, checked with a signed
+- Says: Linux x86-64 and ARM64 archives for 0.23.1, checked with a signed
   SHA256SUMS list.
 - Sources:
   `coordinator: private pre-release evidence; Release archives and URLs`,
   `coordinator: DOCS-V public release URLs, 2026-10-24`
-- Figures: `mina-0.23.0-linux-x86_64.tar.gz`, `mina-0.23.0-linux-arm64.tar.gz`,
+- Figures: `mina-0.23.1-linux-x86_64.tar.gz`, `mina-0.23.1-linux-arm64.tar.gz`,
   `SHA256SUMS`
 - Caveat kept: the v0.23.0 release, published on 21 November 2026, lists both
   archives, the web archive, SHA256SUMS and SHA256SUMS.sig at the URLs in
