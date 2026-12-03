@@ -14,13 +14,16 @@ use multiaddr::{multiaddr, Multiaddr};
 use p2p_testing::{
     cluster::{Cluster, ClusterBuilder, ClusterEvent, Listener},
     event::{allow_disconnections, event_mapper_effect, RustNodeEvent},
-    futures::TryStreamExt,
+    futures::{StreamExt, TryStreamExt},
+    libp2p::{identify, swarm::SwarmEvent},
+    libp2p_node::{Libp2pBehaviourEvent, Libp2pNodeConfig},
     predicates::{async_fn, listener_is_ready, peer_is_connected},
     redux::{Action, State},
     rust_node::{RustNodeConfig, RustNodeId},
     service::ClusterService,
     stream::ClusterStreamExt,
     test_node::TestNode,
+    utils::wait_for_all_nodes_to_listen,
 };
 use redux::{ActionWithMeta, Store};
 
@@ -97,6 +100,53 @@ async fn rust_node_to_rust_node() -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// The identify message a libp2p peer, such as OCaml's libp2p helper, reads
+/// from this node names the client and its version, not the bare `mina` it
+/// once sent. The protocol version stays go-libp2p's `ipfs/0.1.0`.
+#[tokio::test]
+async fn libp2p_peer_reads_the_agent_version() -> anyhow::Result<()> {
+    let mut cluster = ClusterBuilder::new()
+        .ports_with_len(10)
+        .idle_duration(Duration::from_millis(100))
+        .start()
+        .await?;
+
+    let rust_node = cluster.add_rust_node(RustNodeConfig::default())?;
+    let libp2p_node = cluster.add_libp2p_node(Libp2pNodeConfig::default())?;
+    let rust_peer_id: p2p_testing::libp2p::PeerId = cluster.peer_id(rust_node).try_into()?;
+
+    let listening =
+        wait_for_all_nodes_to_listen(&mut cluster, [rust_node], Duration::from_secs(2)).await;
+    assert!(listening, "the Rust node should listen");
+    cluster.connect(libp2p_node, rust_node)?;
+
+    let mut received = None;
+    let mut stream = cluster.stream().take_during(Duration::from_secs(10));
+    while let Some(event) = stream.next().await {
+        if let ClusterEvent::Libp2p {
+            id,
+            event:
+                SwarmEvent::Behaviour(Libp2pBehaviourEvent::Identify(identify::Event::Received {
+                    peer_id,
+                    info,
+                })),
+        } = event
+        {
+            if id == libp2p_node && peer_id == rust_peer_id {
+                received = Some(info);
+                break;
+            }
+        }
+    }
+    let info = received.expect("the libp2p peer should receive an identify message");
+    assert_eq!(
+        info.agent_version,
+        concat!("mina-rust/", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(info.protocol_version, "ipfs/0.1.0");
     Ok(())
 }
 

@@ -184,6 +184,15 @@ mina wallet generate --output ~/keys/producer-key`}
             other block production options.
           </p>
           <p>
+            Each block the node produces proposes protocol version 4.0.1, as
+            blocks from OCaml 4.0.5 do. The proposal is a signal to other nodes
+            and activates nothing. To propose another version, add{" "}
+            <DocLink href="/docs/cli/#node--proposed-protocol-version">
+              <C>--proposed-protocol-version</C>
+            </DocLink>
+            .
+          </p>
+          <p>
             A block producer keeps proofs in memory, not in the{" "}
             <DocLink href="/docs/run-a-node/#proof-cache">proof cache</DocLink>.{" "}
             <C>--proof-cache</C> turns the cache on.

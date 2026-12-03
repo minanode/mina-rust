@@ -47,6 +47,19 @@ impl BlockProducerConfig {
         }
     }
 
+    /// Whether this node may propose `proposed_protocol_version`: peers
+    /// accept it and an archive stores it
+    /// ([`mina_core::protocol_version::check_proposed`]). Both node builders
+    /// check it at startup, and `build_unproven_block` builds no block
+    /// without it.
+    pub fn check_proposed_protocol_version(
+        &self,
+    ) -> Result<(), mina_core::protocol_version::ProtocolVersionError> {
+        self.proposed_protocol_version
+            .as_ref()
+            .map_or(Ok(()), mina_core::protocol_version::check_proposed)
+    }
+
     pub fn coinbase_receiver(&self) -> &NonZeroCurvePoint {
         self.custom_coinbase_receiver
             .as_ref()

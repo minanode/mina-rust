@@ -31,6 +31,11 @@ pub fn build_unproven_block(
     emitted_ledger_proof: Option<&v2::LedgerProofProdStableV2>,
     stake_proof_sparse_ledger: &v2::MinaBaseSparseLedgerBaseStableV2,
 ) -> Result<(BlockWithoutProof, v2::StateHash), String> {
+    // Both node builders refuse such a proposal at startup; this covers any
+    // other caller.
+    config
+        .check_proposed_protocol_version()
+        .map_err(|error| format!("invalid proposed protocol version: {error}"))?;
     let Some(pred_block) = chain.last() else {
         return Err("no predecessor block".to_owned());
     };

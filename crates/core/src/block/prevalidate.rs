@@ -86,19 +86,21 @@ pub fn validate_genesis_state(
     Ok(())
 }
 
+/// The header's versions, as OCaml's `Header.protocol_version_status`
+/// checks them: the current and any proposed version must be valid
+/// (`Protocol_version.is_valid`, which reads each part as a signed OCaml
+/// `int`), and the current one must match this node's transaction and network
+/// versions.
+///
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/bbb1ad8c1ceeab20f30d048edfa084e3a3270544/src/lib/mina_block/header.ml#L106-L118>
 pub fn validate_protocol_versions(block: &ArcBlockWithHash) -> Result<(), BlockPrevalidationError> {
-    let min_transaction_version = 1.into();
-    let v = &block.header().current_protocol_version;
-    let nv = block
-        .header()
-        .proposed_protocol_version_opt
-        .as_ref()
-        .unwrap_or(v);
-
-    // Our version values are unsigned, so there is no need to check that the
-    // other parts are not negative.
-    let valid =
-        v.transaction >= min_transaction_version && nv.transaction >= min_transaction_version;
+    let header = block.header();
+    let v = &header.current_protocol_version;
+    let valid = crate::protocol_version::is_valid(v)
+        && header
+            .proposed_protocol_version_opt
+            .as_ref()
+            .is_none_or(crate::protocol_version::is_valid);
     if !valid {
         return Err(BlockPrevalidationError::InvalidProtocolVersion);
     }
@@ -216,7 +218,10 @@ mod tests {
         v2::{MinaBlockBlockStableV2, StateBodyHash, StateHash},
     };
 
-    use super::{prevalidate_block, validate_delta_block_chain, BlockPrevalidationError};
+    use super::{
+        prevalidate_block, validate_delta_block_chain, validate_protocol_versions,
+        BlockPrevalidationError,
+    };
     use crate::block::BlockWithHash;
 
     /// A mainnet block at 563978 from live gossip: an 8-byte length, the
@@ -237,6 +242,40 @@ mod tests {
             validate_delta_block_chain(&block.header),
             Err(BlockPrevalidationError::InvalidDeltaBlockChainProof)
         )
+    }
+
+    /// A version part is an OCaml `int` on the wire. A negative one reads as
+    /// a `u64` above `i64::MAX`, and OCaml's `is_valid` refuses it in either
+    /// version, whatever the part.
+    #[test]
+    fn negative_version_parts_are_invalid() {
+        use mina_p2p_messages::{binprot::BinProtWrite, number::Number};
+        let minus_one = Number(-1i64 as u64);
+        let check = |block: MinaBlockBlockStableV2| {
+            let mut bytes = Vec::new();
+            block.binprot_write(&mut bytes).unwrap();
+            let read = MinaBlockBlockStableV2::binprot_read(&mut &bytes[..]).unwrap();
+            validate_protocol_versions(&BlockWithHash::try_new(read.into()).unwrap())
+        };
+        let live = block();
+        assert!(check(live.clone()).is_ok());
+        let invalid = |result: Result<(), BlockPrevalidationError>| {
+            matches!(result, Err(BlockPrevalidationError::InvalidProtocolVersion))
+        };
+        for part in 0..3 {
+            let mut proposing = live.clone();
+            let mut version = live.header.current_protocol_version.clone();
+            *[
+                &mut version.transaction,
+                &mut version.network,
+                &mut version.patch,
+            ][part] = minus_one.clone();
+            proposing.header.proposed_protocol_version_opt = Some(version);
+            assert!(invalid(check(proposing)), "proposed part {part}");
+        }
+        let mut current = live.clone();
+        current.header.current_protocol_version.patch = minus_one;
+        assert!(invalid(check(current)));
     }
 
     #[test]

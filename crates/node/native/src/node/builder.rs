@@ -31,7 +31,7 @@ use mina_node::{
     SnarkerSetting, SnarkerStrategy, TransitionFrontierConfig,
 };
 use mina_node_common::{archive::config::ArchiveStorageOptions, p2p::TaskSpawner};
-use mina_p2p_messages::v2::NonZeroCurvePoint;
+use mina_p2p_messages::v2::{NonZeroCurvePoint, ProtocolVersionStableV2};
 use rand::Rng;
 
 use crate::NodeServiceBuilder;
@@ -423,6 +423,23 @@ impl NodeBuilder {
         Ok(self)
     }
 
+    /// The protocol version produced blocks propose, in place of
+    /// `PROPOSED_PROTOCOL_VERSION`.
+    pub fn proposed_protocol_version(
+        &mut self,
+        version: ProtocolVersionStableV2,
+    ) -> anyhow::Result<&mut Self> {
+        let bp = self.block_producer.as_mut().ok_or_else(|| {
+            anyhow::anyhow!(
+                "can't set proposed_protocol_version when block producer is not initialized."
+            )
+        })?;
+        mina_node::core::protocol_version::check_proposed(&version)
+            .map_err(|error| anyhow::anyhow!("invalid proposed protocol version: {error}"))?;
+        bp.proposed_protocol_version = Some(version);
+        Ok(self)
+    }
+
     pub fn custom_block_producer_config(
         &mut self,
         config: BlockProducerConfig,
@@ -566,6 +583,12 @@ impl NodeBuilder {
     }
 
     pub fn build(mut self) -> anyhow::Result<Node> {
+        // Whichever setter put it there, a produced block must propose only a
+        // version that peers accept and an archive stores.
+        if let Some(bp) = &self.block_producer {
+            bp.check_proposed_protocol_version()
+                .map_err(|error| anyhow::anyhow!("invalid proposed protocol version: {error}"))?;
+        }
         self.genesis_config.initialize_runtime()?;
         if let Some(daemon) = self.genesis_config.runtime_config()?.daemon {
             self.daemon_conf = daemon;

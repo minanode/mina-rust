@@ -1,4 +1,4 @@
-use mina_node::ActionKind;
+use mina_node::{p2p::network::identify::AGENT_VERSION, ActionKind};
 
 use crate::{
     cluster::ClusterNodeId,
@@ -43,7 +43,7 @@ impl KademliaBootstrap {
             nodes.push((node_id, peer_id));
 
             wait_for_bootstrap(&mut runner, node_id).await;
-            wait_for_identify(&mut runner, seed_node, peer_id, "mina").await;
+            wait_for_identify(&mut runner, seed_node, peer_id, AGENT_VERSION).await;
         }
 
         let peer_ids = nodes.iter().map(|node| node.1);
@@ -59,7 +59,7 @@ impl KademliaBootstrap {
         let new_node_peer_id = runner.node(new_node).expect("Not note found").peer_id();
 
         wait_for_bootstrap(&mut runner, new_node).await;
-        wait_for_identify(&mut runner, seed_node, new_node_peer_id, "mina").await;
+        wait_for_identify(&mut runner, seed_node, new_node_peer_id, AGENT_VERSION).await;
         let new_has_peers =
             check_kademlia_entries(&mut runner, seed_node, peer_ids).unwrap_or_default();
         assert!(

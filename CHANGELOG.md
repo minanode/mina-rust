@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **CLI**: `mina node --proposed-protocol-version NN.NN.NN`, or
+  `MINA_PROPOSED_PROTOCOL_VERSION`, sets the version that produced blocks
+  propose in place of the built-in 4.0.1, as OCaml 4.0.5's flag does. The node
+  refuses at startup a version that peers reject or an archive cannot store
+  ([#73](https://github.com/minanode/mina-rust/pull/73))
+- **GraphQL**: `Block` has `currentProtocolVersion` and
+  `proposedProtocolVersion`, with OCaml 4.0.5's `ProtocolVersion` type
+  ([#73](https://github.com/minanode/mina-rust/pull/73))
+
+### Changed
+
+- **P2P**: the node sends `mina-rust/<version>` as its libp2p identify agent
+  version, in place of `mina`, so a peer can tell which client and release it
+  talks to ([#73](https://github.com/minanode/mina-rust/pull/73))
+- **Node**: header prevalidation applies OCaml's `Protocol_version.is_valid` to
+  the current and any proposed version, as OCaml's
+  `Header.protocol_version_status` does
+  ([#73](https://github.com/minanode/mina-rust/pull/73))
+
 ## [0.23.1] - 2026-12-01
 
 0.23.1 fixes a bug that stopped a long-running node from adding gossiped

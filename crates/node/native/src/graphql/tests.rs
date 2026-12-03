@@ -121,31 +121,60 @@ const BLOCKS: &[(u32, &str)] = &[
     ),
 ];
 
+/// A devnet block whose header has current version 4.0.0 and proposes 4.0.1.
+/// The header does not say which software produced it. From the public
+/// `mina_network_block_data` bucket, as `devnet-<height>-<hash>.json`.
+const DEVNET_PROPOSING_BLOCK: (u32, &str) = (
+    598594,
+    "3NL9vDQGhwPnpUgURu79ZY5LtdefKJMXAeiGCfCT1BVgP8M2Rh7v",
+);
+
+fn devnet_blocks() -> PathBuf {
+    files().join("blocks/devnet")
+}
+
 fn init_network() {
     // Another test may have set it already.
     let _ = NetworkConfig::init("mainnet");
 }
 
-/// A precomputed block as the node keeps it. The proof and protocol
-/// versions are not shown by GraphQL, so they are placeholders.
+/// A precomputed block as the node keeps it. The proof is a placeholder:
+/// the test of `protocolStateProof` reads the file's. The protocol versions
+/// are the file's.
 fn load_block(height: u32, hash: &str) -> AppliedBlock {
     load_block_from(&files().join("blocks"), height, hash)
 }
 
+/// The protocol versions of a precomputed block: `protocol_version` and
+/// `proposed_protocol_version`, which OCaml leaves out when there is none.
+fn precomputed_protocol_versions(
+    dir: &std::path::Path,
+    height: u32,
+    hash: &str,
+) -> (ProtocolVersionStableV2, Option<ProtocolVersionStableV2>) {
+    let json = mina_block_replay::read_block_json(&dir.join(format!("{height}-{hash}.json")))
+        .expect("precomputed block");
+    let version = |key: &str| {
+        json.get(key)
+            .map(|value| serde_json::from_value(value.clone()).expect(key))
+    };
+    (
+        version("protocol_version").expect("protocol_version"),
+        version("proposed_protocol_version"),
+    )
+}
+
 fn load_block_from(dir: &std::path::Path, height: u32, hash: &str) -> AppliedBlock {
     let block = mina_block_replay::read_block(dir, height, hash).expect("precomputed block");
+    let (current, proposed) = precomputed_protocol_versions(dir, height, hash);
     let previous = block.protocol_state.previous_state_hash.clone();
     let block = MinaBlockBlockStableV2 {
         header: MinaBlockHeaderStableV2 {
             protocol_state: block.protocol_state,
             protocol_state_proof: mina_core::dummy::dummy_blockchain_proof(),
             delta_block_chain_proof: (previous, List::new()),
-            current_protocol_version: ProtocolVersionStableV2 {
-                transaction: 4u64.into(),
-                network: 0u64.into(),
-                patch: 0u64.into(),
-            },
-            proposed_protocol_version_opt: None,
+            current_protocol_version: current,
+            proposed_protocol_version_opt: proposed,
         },
         body: StagedLedgerDiffBodyStableV1 {
             staged_ledger_diff: block.staged_ledger_diff,
@@ -1258,6 +1287,177 @@ async fn genesis_staged_ledger_proof_emitted_from_frontier() {
         emitted(&execute(node, "G", QUERY, json!({})).await),
         json!(true)
     );
+}
+
+const PROTOCOL_VERSIONS_QUERY: &str = "query V($maxLength: Int) { bestChain(maxLength: $maxLength) { stateHash currentProtocolVersion { transaction network patch } proposedProtocolVersion { transaction network patch } } }";
+
+/// `currentProtocolVersion` and `proposedProtocolVersion` give the versions
+/// in the block header, as OCaml 4.0.5's `Block` does. The precomputed blocks
+/// OCaml wrote hold the same values, in `protocol_version` and
+/// `proposed_protocol_version`, with the same field names. The mainnet block
+/// proposes nothing and the devnet block proposes 4.0.1. `block` gives the
+/// same as `bestChain`.
+#[tokio::test]
+async fn block_protocol_versions_as_precomputed_blocks() {
+    init_network();
+    let blocks = [
+        (files().join("blocks"), BLOCKS[2]),
+        (devnet_blocks(), DEVNET_PROPOSING_BLOCK),
+    ];
+    let node = FakeNode {
+        best_chain: blocks
+            .iter()
+            .map(|(dir, (height, hash))| load_block_from(dir, *height, hash))
+            .collect(),
+        ..Default::default()
+    };
+    let response = execute(
+        node.clone(),
+        "V",
+        PROTOCOL_VERSIONS_QUERY,
+        json!({ "maxLength": 2 }),
+    )
+    .await;
+    assert_eq!(response.get("errors"), None, "{response}");
+    let chain = response["data"]["bestChain"].as_array().unwrap();
+    assert_eq!(chain.len(), 2);
+    for ((dir, (height, hash)), ours) in blocks.iter().zip(chain) {
+        let precomputed =
+            mina_block_replay::read_block_json(&dir.join(format!("{height}-{hash}.json"))).unwrap();
+        assert_eq!(ours["stateHash"], *hash);
+        assert_eq!(
+            ours["currentProtocolVersion"], precomputed["protocol_version"],
+            "{height}"
+        );
+        assert_eq!(
+            ours["proposedProtocolVersion"],
+            precomputed
+                .get("proposed_protocol_version")
+                .cloned()
+                .unwrap_or(Value::Null),
+            "{height}"
+        );
+
+        let query = format!(
+            "query B {{ block(stateHash: {hash:?}) {{ currentProtocolVersion {{ transaction network patch }} proposedProtocolVersion {{ transaction network patch }} }} }}"
+        );
+        let block = execute(node.clone(), "B", &query, json!({})).await;
+        assert_eq!(block.get("errors"), None, "{block}");
+        assert_eq!(
+            block["data"]["block"]["currentProtocolVersion"],
+            ours["currentProtocolVersion"]
+        );
+        assert_eq!(
+            block["data"]["block"]["proposedProtocolVersion"],
+            ours["proposedProtocolVersion"]
+        );
+    }
+    let version = json!({ "transaction": 4, "network": 0, "patch": 0 });
+    assert_eq!(chain[0]["currentProtocolVersion"], version);
+    assert_eq!(chain[0]["proposedProtocolVersion"], Value::Null);
+    assert_eq!(chain[1]["currentProtocolVersion"], version);
+    assert_eq!(
+        chain[1]["proposedProtocolVersion"],
+        json!({ "transaction": 4, "network": 0, "patch": 1 })
+    );
+}
+
+/// OCaml's `genesisBlock` shows the daemon's protocol version, 4.0.0, and no
+/// proposal, whatever block the node holds as its genesis. Here that block
+/// proposes 4.0.1.
+#[tokio::test]
+async fn genesis_block_protocol_versions_as_ocaml() {
+    init_network();
+    let (height, hash) = DEVNET_PROPOSING_BLOCK;
+    let proposing = load_block_from(&devnet_blocks(), height, hash);
+    assert!(proposing
+        .block
+        .header()
+        .proposed_protocol_version_opt
+        .is_some());
+    let node = FakeNode {
+        genesis: Some(proposing.block.clone()),
+        best_chain: vec![proposing],
+        ..Default::default()
+    };
+    let response = execute(
+        node,
+        "G",
+        "query G { genesisBlock { currentProtocolVersion { transaction network patch } proposedProtocolVersion { transaction network patch } } }",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        response,
+        json!({ "data": { "genesisBlock": {
+            "currentProtocolVersion": { "transaction": 4, "network": 0, "patch": 0 },
+            "proposedProtocolVersion": null,
+        } } })
+    );
+}
+
+/// `ProtocolVersion` and the two `Block` fields as OCaml 4.0.5's
+/// `graphql_schema.json` has them: names, order, types, nullability and
+/// descriptions (`tests/files/graphql/ocaml/protocol-version-schema-4.0.5.json`
+/// is projected from it).
+#[tokio::test]
+async fn protocol_version_schema_matches_ocaml_4_0_5() {
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../tests/files/graphql/ocaml/protocol-version-schema-4.0.5.json"
+    ))
+    .unwrap();
+    fn type_name(t: &Value) -> String {
+        match t["kind"].as_str().unwrap() {
+            "NON_NULL" => format!("{}!", type_name(&t["ofType"])),
+            "LIST" => format!("[{}]", type_name(&t["ofType"])),
+            _ => t["name"].as_str().unwrap().to_owned(),
+        }
+    }
+    for (name, spec) in expected["types"].as_object().unwrap() {
+        let query = format!(
+            r#"query Schema {{ __type(name: "{name}") {{ name description fields(includeDeprecated: true) {{ name description args {{ name }} type {{ kind name ofType {{ kind name ofType {{ kind name }} }} }} }} }} }}"#
+        );
+        let response = execute(FakeNode::default(), "Schema", &query, json!({})).await;
+        assert!(response.get("errors").is_none(), "{response}");
+        let actual = &response["data"]["__type"];
+        assert_eq!(actual["name"], *name, "missing type {name}");
+        if let Some(description) = spec.get("description") {
+            assert_eq!(actual["description"], *description, "{name} description");
+        }
+        let fields = actual["fields"].as_array().unwrap();
+        let names: Vec<_> = fields.iter().map(|f| &f["name"]).collect();
+        let expected_names: Vec<_> = spec["field_names"].as_array().unwrap().iter().collect();
+        assert_eq!(names, expected_names, "{name} fields");
+        for field in spec["fields"].as_array().unwrap() {
+            let f = fields.iter().find(|f| f["name"] == field["name"]).unwrap();
+            assert_eq!(
+                type_name(&f["type"]),
+                field["type"],
+                "{name}.{}",
+                field["name"]
+            );
+            assert_eq!(
+                f["description"], field["description"],
+                "{name}.{} description",
+                field["name"]
+            );
+            assert_eq!(f["args"], json!([]), "{name}.{} args", field["name"]);
+        }
+    }
+}
+
+/// `--public-graphql` serves both fields, as OCaml's limited schema serves
+/// every `Block` field.
+#[tokio::test]
+async fn public_policy_takes_protocol_versions() {
+    let response = public(json!({
+        "query": PROTOCOL_VERSIONS_QUERY,
+        "variables": { "maxLength": 3 },
+    }))
+    .await
+    .unwrap();
+    assert_eq!(response.get("errors"), None, "{response}");
+    assert_eq!(response["data"]["bestChain"].as_array().unwrap().len(), 3);
 }
 
 /// Executes a request through the HTTP handler's pipeline, as a client
