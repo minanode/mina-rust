@@ -15,6 +15,7 @@ pub mod thread;
 
 pub mod constants;
 pub mod dummy;
+pub mod protocol_version;
 
 pub mod block;
 pub mod p2p;

@@ -297,6 +297,7 @@ mod tests {
             "MINA_SNARKER_FEE",
             "MINA_SNARKER_STRATEGY",
             "MINA_SNARKER_BLOCK_FIRST_LEAD",
+            "MINA_PROPOSED_PROTOCOL_VERSION",
             "MINA_VERBOSITY",
             "MINA_RECORD",
             "MINA_RNG_SEED",

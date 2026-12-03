@@ -31,6 +31,7 @@ use mina_node_native::{
     tracing::{self, LogFileOptions},
     NodeBuilder,
 };
+use mina_p2p_messages::v2::ProtocolVersionStableV2;
 use reqwest::Url;
 use std::{
     ffi::OsStr,
@@ -72,6 +73,25 @@ fn parse_record(value: &str) -> Result<String, String> {
         other => Err(format!(
             "unknown --record mode {other:?}: expected none or state-with-input-actions"
         )),
+    }
+}
+
+/// A `--proposed-protocol-version` value. It reads as OCaml reads the flag
+/// and passes the check peers make on received blocks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProposedProtocolVersion(pub ProtocolVersionStableV2);
+
+impl std::str::FromStr for ProposedProtocolVersion {
+    type Err = mina_core::protocol_version::ProtocolVersionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        mina_core::protocol_version::parse_proposed(s).map(Self)
+    }
+}
+
+impl std::fmt::Display for ProposedProtocolVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&mina_core::protocol_version::to_string(&self.0))
     }
 }
 
@@ -489,6 +509,21 @@ pub struct Node {
         help_heading = "Block production"
     )]
     pub block_inject_delay_ms: u64,
+
+    /// The protocol version that the blocks this node produces propose, as
+    /// NN.NN.NN (transaction, network and patch version).
+    ///
+    /// The proposal is a signal to other nodes and activates nothing. Peers
+    /// reject a block that proposes transaction version 0, so the node
+    /// refuses to start with it. There is no value that proposes nothing.
+    #[arg(
+        long,
+        env = "MINA_PROPOSED_PROTOCOL_VERSION",
+        default_value_t = ProposedProtocolVersion(mina_core::constants::PROPOSED_PROTOCOL_VERSION),
+        value_name = "NN.NN.NN",
+        help_heading = "Block production"
+    )]
+    pub proposed_protocol_version: ProposedProtocolVersion,
 
     // SNARK work.
     /// Run the SNARK worker, with fees paid to this public key (B62...).
@@ -1420,6 +1455,12 @@ impl Node {
             mina_node::core::info!(mina_node::core::log::system_time(); summary = "loaded block producer provers");
             node_builder.block_producer_from_file(producer_key_path, password, None)?;
             node_builder.block_inject_delay_ms(self.block_inject_delay_ms)?;
+            node_builder.proposed_protocol_version(self.proposed_protocol_version.0.clone())?;
+            mina_node::core::info!(
+                mina_node::core::log::system_time();
+                summary = "proposing a protocol version in produced blocks",
+                proposed_protocol_version = self.proposed_protocol_version.to_string(),
+            );
 
             if let Some(pub_key) = self.coinbase_receiver {
                 node_builder
@@ -2468,6 +2509,74 @@ mod tests {
             0
         );
         assert!(parse(&["--snarker-block-first-lead", "4201"]).is_err());
+    }
+
+    /// `--proposed-protocol-version` defaults to the proposal built into
+    /// OCaml 4.0.5, 4.0.1, and takes a version as OCaml's flag does. A
+    /// version peers reject (transaction version 0) or one OCaml can't read
+    /// stops the node at startup. Its variable is
+    /// MINA_PROPOSED_PROTOCOL_VERSION.
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/bbb1ad8c1ceeab20f30d048edfa084e3a3270544/src/lib/node_config/version/node_config_version.ml#L8-L11>
+    #[test]
+    fn proposed_protocol_version_is_read_and_checked_at_startup() {
+        let version = |transaction: u64, network: u64, patch: u64| {
+            ProposedProtocolVersion(ProtocolVersionStableV2 {
+                transaction: transaction.into(),
+                network: network.into(),
+                patch: patch.into(),
+            })
+        };
+        assert_eq!(
+            parse(&[]).unwrap().proposed_protocol_version,
+            version(4, 0, 1)
+        );
+        for (value, expected) in [
+            ("4.0.2", version(4, 0, 2)),
+            ("4.0.1", version(4, 0, 1)),
+            ("5.1.0", version(5, 1, 0)),
+            ("04.00.02", version(4, 0, 2)),
+        ] {
+            assert_eq!(
+                parse(&["--proposed-protocol-version", value])
+                    .unwrap()
+                    .proposed_protocol_version,
+                expected,
+                "{value}"
+            );
+        }
+        for value in [
+            "",
+            "4",
+            "4.0",
+            "4.0.1.0",
+            "4..1",
+            "4.0.x",
+            "v4.0.1",
+            "4.0.1 ",
+            "0.0.0",
+            "0.4.1",
+            "4.0.4611686018427387904",
+        ] {
+            let error = parse(&["--proposed-protocol-version", value]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{value:?}");
+        }
+
+        let command = <Cli as clap::CommandFactory>::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("proposed-protocol-version"))
+            .unwrap();
+        assert_eq!(
+            arg.get_env(),
+            Some(OsStr::new("MINA_PROPOSED_PROTOCOL_VERSION"))
+        );
+        let defaults: Vec<_> = arg
+            .get_default_values()
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(defaults, ["4.0.1"], "the help shows the default");
     }
 
     /// SW-rand: the worker picks jobs at random unless told `seq`, as

@@ -267,6 +267,14 @@ The least milliseconds after the start of its slot before the node publishes a b
 
 Default: `1000`.
 
+#### `--proposed-protocol-version <NN.NN.NN>`
+
+The protocol version that the blocks this node produces propose, as NN.NN.NN (transaction, network and patch version).
+
+The proposal is a signal to other nodes and activates nothing. Peers reject a block that proposes transaction version 0, so the node refuses to start with it. There is no value that proposes nothing.
+
+Default: `4.0.1`. Environment: `MINA_PROPOSED_PROTOCOL_VERSION`.
+
 ### SNARK work
 
 #### `--run-snarker <PUBLIC_KEY>`

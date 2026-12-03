@@ -31,7 +31,7 @@ use mina_node::{
     SnarkerSetting, SnarkerStrategy, TransitionFrontierConfig,
 };
 use mina_node_common::{archive::config::ArchiveStorageOptions, p2p::TaskSpawner};
-use mina_p2p_messages::v2::NonZeroCurvePoint;
+use mina_p2p_messages::v2::{NonZeroCurvePoint, ProtocolVersionStableV2};
 use rand::Rng;
 
 use crate::NodeServiceBuilder;
@@ -420,6 +420,21 @@ impl NodeBuilder {
         })?;
         bp.block_inject_delay_ms =
             mina_node::block_producer::effective_block_inject_delay_ms(delay_ms);
+        Ok(self)
+    }
+
+    /// The protocol version produced blocks propose, in place of
+    /// `PROPOSED_PROTOCOL_VERSION`.
+    pub fn proposed_protocol_version(
+        &mut self,
+        version: ProtocolVersionStableV2,
+    ) -> anyhow::Result<&mut Self> {
+        let bp = self.block_producer.as_mut().ok_or_else(|| {
+            anyhow::anyhow!(
+                "can't set proposed_protocol_version when block producer is not initialized."
+            )
+        })?;
+        bp.proposed_protocol_version = Some(version);
         Ok(self)
     }
 
