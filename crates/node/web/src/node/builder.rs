@@ -292,6 +292,13 @@ impl NodeBuilder {
     }
 
     pub fn build(self) -> anyhow::Result<Node> {
+        // A custom block producer config may carry any proposal; a produced
+        // block must propose only a version that peers accept and an archive
+        // stores.
+        if let Some(bp) = &self.block_producer {
+            bp.check_proposed_protocol_version()
+                .map_err(|error| anyhow::anyhow!("invalid proposed protocol version: {error}"))?;
+        }
         self.genesis_config.initialize_runtime()?;
         let daemon = self
             .genesis_config

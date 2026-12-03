@@ -17,7 +17,20 @@ pub enum ProtocolVersionError {
     TooLarge,
     #[error("the transaction version, the first part, must be at least 1")]
     Invalid,
+    #[error(
+        "each part of a proposed version must be at most {}, the largest an archive database stores",
+        ARCHIVE_MAX_PART
+    )]
+    ArchiveRange,
 }
+
+/// The largest version part an archive database stores: the archive schema
+/// keeps the three parts in PostgreSQL `integer` columns. Peers accept parts
+/// up to `binprot::OCAML_MAX_INT`, but an archive could not record a block
+/// that proposes more.
+///
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/bbb1ad8c1ceeab20f30d048edfa084e3a3270544/src/app/archive/create_schema.sql#L474-L480>
+pub const ARCHIVE_MAX_PART: u64 = i32::MAX as u64;
 
 /// Reads a version as OCaml's `Protocol_version.of_string_exn` does: three
 /// parts separated by dots, each a string of ASCII digits that is an OCaml
@@ -65,16 +78,29 @@ pub fn is_valid(version: &ProtocolVersionStableV2) -> bool {
 
 /// A version to propose in produced blocks, as given to
 /// `--proposed-protocol-version`. It must read as in OCaml ([`of_string`])
-/// and pass [`is_valid`]. OCaml's daemon checks only the first at startup,
-/// then its peers reject the blocks it produces with an invalid version.
+/// and pass [`check_proposed`]. OCaml's daemon checks only the first at
+/// startup, then its peers reject the blocks it produces with an invalid
+/// version.
 ///
 /// OCaml: <https://github.com/MinaProtocol/mina/blob/bbb1ad8c1ceeab20f30d048edfa084e3a3270544/src/app/cli/src/init/mina_run.ml#L144-L167>
 pub fn parse_proposed(s: &str) -> Result<ProtocolVersionStableV2, ProtocolVersionError> {
     let version = of_string(s)?;
-    if !is_valid(&version) {
+    check_proposed(&version)?;
+    Ok(version)
+}
+
+/// Whether a producer may propose `version`, however it was set: peers must
+/// accept it ([`is_valid`]) and an archive must be able to store it
+/// ([`ARCHIVE_MAX_PART`]). The second rule is stricter than OCaml's.
+pub fn check_proposed(version: &ProtocolVersionStableV2) -> Result<(), ProtocolVersionError> {
+    if !is_valid(version) {
         return Err(ProtocolVersionError::Invalid);
     }
-    Ok(version)
+    let parts = [&version.transaction, &version.network, &version.patch];
+    if parts.iter().any(|part| part.0 > ARCHIVE_MAX_PART) {
+        return Err(ProtocolVersionError::ArchiveRange);
+    }
+    Ok(())
 }
 
 /// `transaction.network.patch`, as OCaml's `Protocol_version.to_string`.
@@ -167,6 +193,22 @@ mod tests {
         assert_eq!(parse_proposed("0.0.0"), Err(ProtocolVersionError::Invalid));
         assert_eq!(parse_proposed("0.4.1"), Err(ProtocolVersionError::Invalid));
         assert_eq!(parse_proposed("4.0"), Err(ProtocolVersionError::Form));
+    }
+
+    /// A proposal must fit the archive's 32-bit columns, however it is set.
+    #[test]
+    fn check_proposed_keeps_proposals_archivable() {
+        use ProtocolVersionError::*;
+        let max = ARCHIVE_MAX_PART;
+        assert_eq!(check_proposed(&version(4, 0, 1)), Ok(()));
+        assert_eq!(check_proposed(&version(max, max, max)), Ok(()));
+        assert_eq!(check_proposed(&version(4, 0, max + 1)), Err(ArchiveRange));
+        assert_eq!(check_proposed(&version(max + 1, 0, 0)), Err(ArchiveRange));
+        assert_eq!(check_proposed(&version(0, 0, 1)), Err(Invalid));
+        assert_eq!(check_proposed(&version(4, -1i64 as u64, 0)), Err(Invalid));
+        assert_eq!(parse_proposed("4.0.2147483647"), Ok(version(4, 0, max)));
+        assert_eq!(parse_proposed("4.0.2147483648"), Err(ArchiveRange));
+        assert_eq!(parse_proposed("4611686018427387903.0.0"), Err(ArchiveRange));
     }
 
     /// OCaml prints with `%u.%u.%u`.

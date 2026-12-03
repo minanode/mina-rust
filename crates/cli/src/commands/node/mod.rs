@@ -76,8 +76,9 @@ fn parse_record(value: &str) -> Result<String, String> {
     }
 }
 
-/// A `--proposed-protocol-version` value. It reads as OCaml reads the flag
-/// and passes the check peers make on received blocks.
+/// A `--proposed-protocol-version` value. It reads as OCaml reads the flag,
+/// passes the check peers make on received blocks and fits an archive
+/// database.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProposedProtocolVersion(pub ProtocolVersionStableV2);
 
@@ -514,8 +515,9 @@ pub struct Node {
     /// NN.NN.NN (transaction, network and patch version).
     ///
     /// The proposal is a signal to other nodes and activates nothing. Peers
-    /// reject a block that proposes transaction version 0, so the node
-    /// refuses to start with it. There is no value that proposes nothing.
+    /// reject a block that proposes transaction version 0, and an archive
+    /// database stores no part above 2147483647, so the node refuses to start
+    /// with either. There is no value that proposes nothing.
     #[arg(
         long,
         env = "MINA_PROPOSED_PROTOCOL_VERSION",
@@ -2513,8 +2515,8 @@ mod tests {
 
     /// `--proposed-protocol-version` defaults to the proposal built into
     /// OCaml 4.0.5, 4.0.1, and takes a version as OCaml's flag does. A
-    /// version peers reject (transaction version 0) or one OCaml can't read
-    /// stops the node at startup. Its variable is
+    /// version peers reject (transaction version 0), one an archive can't
+    /// store or one OCaml can't read stops the node at startup. Its variable is
     /// MINA_PROPOSED_PROTOCOL_VERSION.
     ///
     /// OCaml: <https://github.com/MinaProtocol/mina/blob/bbb1ad8c1ceeab20f30d048edfa084e3a3270544/src/lib/node_config/version/node_config_version.ml#L8-L11>
@@ -2556,6 +2558,7 @@ mod tests {
             "4.0.1 ",
             "0.0.0",
             "0.4.1",
+            "4.0.2147483648",
             "4.0.4611686018427387904",
         ] {
             let error = parse(&["--proposed-protocol-version", value]).unwrap_err();

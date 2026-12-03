@@ -351,13 +351,16 @@ fn proving(genesis: &Genesis, now: Timestamp, slot: u32) -> BlockProducerCurrent
 
 /// A produced block proposes 4.0.1, as OCaml 4.0.5's blocks do: in the block
 /// that is proved and in its gossiped bytes. The state hash and the peers'
-/// header checks are the ones of a block that proposes nothing.
+/// header checks are the ones of a block that proposes nothing. An operator's
+/// proposal takes its place, and a proposal an archive can't store builds no
+/// block.
 #[test]
 fn a_produced_block_proposes_the_built_in_version() {
     use ledger::BaseLedger;
     use mina_core::{
         block::{prevalidate::validate_protocol_versions, BlockWithHash},
         constants::PROPOSED_PROTOCOL_VERSION,
+        protocol_version::ARCHIVE_MAX_PART,
     };
     use mina_p2p_messages::binprot::{BinProtRead, BinProtWrite};
 
@@ -386,7 +389,7 @@ fn a_produced_block_proposes_the_built_in_version() {
     let stake_proof = v2::MinaBaseSparseLedgerBaseStableV2::from(
         &ledger::sparse_ledger::SparseLedger::of_ledger_subset_exn(mask, &[winner]),
     );
-    let build = |config: &BlockProducerConfig| {
+    let try_build = |config: &BlockProducerConfig| {
         build_unproven_block(
             &state.config.consensus_constants,
             config,
@@ -407,8 +410,8 @@ fn a_produced_block_proposes_the_built_in_version() {
             None,
             &stake_proof,
         )
-        .unwrap()
     };
+    let build = |config: &BlockProducerConfig| try_build(config).unwrap();
     let (unproven, hash) = build(&config);
     assert_eq!(
         unproven.proposed_protocol_version_opt.as_ref(),
@@ -419,6 +422,7 @@ fn a_produced_block_proposes_the_built_in_version() {
         proposed_protocol_version: None,
         ..config
     };
+    let silent_config = silent.clone();
     let (silent, silent_hash) = build(&silent);
     assert_eq!(silent.proposed_protocol_version_opt, None);
     assert_eq!(silent_hash, hash);
@@ -435,6 +439,42 @@ fn a_produced_block_proposes_the_built_in_version() {
     let received = BlockWithHash::try_new(received.into()).unwrap();
     assert_eq!(received.hash, hash);
     validate_protocol_versions(&received).unwrap();
+
+    // An operator's own proposal, not the built-in one, reaches the bytes.
+    let chosen = v2::ProtocolVersionStableV2 {
+        transaction: 4.into(),
+        network: 0.into(),
+        patch: 2.into(),
+    };
+    let overridden = BlockProducerConfig {
+        proposed_protocol_version: Some(chosen.clone()),
+        ..silent_config
+    };
+    let (unproven, hash) = build(&overridden);
+    let proof = genesis.block.header().protocol_state_proof.clone();
+    let block = unproven.with_hash_and_proof(hash, proof);
+    let mut bytes = Vec::new();
+    block.block.binprot_write(&mut bytes).unwrap();
+    let received = v2::MinaBlockBlockStableV2::binprot_read(&mut &bytes[..]).unwrap();
+    assert_eq!(received.header.proposed_protocol_version_opt, Some(chosen));
+
+    // A part above the archive's limit: peers accept a block that proposes
+    // it, and this node builds none, whichever way its config was set.
+    let unarchivable = v2::ProtocolVersionStableV2 {
+        transaction: 4.into(),
+        network: 0.into(),
+        patch: (ARCHIVE_MAX_PART + 1).into(),
+    };
+    let mut proposing = received;
+    proposing.header.proposed_protocol_version_opt = Some(unarchivable.clone());
+    validate_protocol_versions(&BlockWithHash::try_new(proposing.into()).unwrap()).unwrap();
+    let refused = BlockProducerConfig {
+        proposed_protocol_version: Some(unarchivable),
+        ..overridden
+    };
+    assert!(refused.check_proposed_protocol_version().is_err());
+    let error = try_build(&refused).unwrap_err();
+    assert!(error.contains("2147483647"), "{error}");
 }
 
 /// A failed block proof discards its won slot (`ProofGenerationFailed`), and the
