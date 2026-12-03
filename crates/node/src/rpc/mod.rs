@@ -308,6 +308,11 @@ pub enum PeerConnectionStatus {
     Connected,
 }
 
+/// The longest agent version a peer's RPC record gives, in bytes. Clients
+/// send short ones (OCaml's is 62 bytes), and the cap bounds what a peer's
+/// Identify message, up to 4 KiB, adds to each copy of the node's status.
+pub const RPC_PEER_AGENT_VERSION_MAX_LEN: usize = 128;
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RpcPeerInfo {
@@ -323,6 +328,13 @@ pub struct RpcPeerInfo {
     pub address: Option<String>,
     pub incoming: bool,
     pub is_libp2p: bool,
+    /// The agent version from the last libp2p Identify message the node kept
+    /// for this peer id, for example `mina-rust/0.23.1`, cut to
+    /// [`RPC_PEER_AGENT_VERSION_MAX_LEN`] bytes. `None` when the node kept no
+    /// Identify message for the peer or the last one had no agent version; a
+    /// WebRTC connection sends none. The peer chooses it; nothing checks it.
+    #[serde(default)]
+    pub agent_version: Option<String>,
     pub time: u64,
 }
 
