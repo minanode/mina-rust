@@ -15,7 +15,7 @@ use ledger::scan_state::{
 };
 use mina_core::{
     block::{AppliedBlock, ArcBlockWithHash},
-    constants::constraint_constants,
+    constants::{constraint_constants, PROTOCOL_VERSION},
 };
 use mina_p2p_messages::{
     b58::{Base58CheckOfBinProt, Base58CheckOfBytes},
@@ -25,8 +25,8 @@ use mina_p2p_messages::{
         MinaBaseSignedCommandPayloadBodyStableV2, MinaBaseSignedCommandStableV2,
         MinaBaseStakeDelegationStableV2, MinaBaseTransactionStatusStableV2,
         MinaBaseUserCommandStableV2, MinaStateBlockchainStateValueStableV2, NonZeroCurvePoint,
-        PrecomputedBlockProof, StagedLedgerDiffDiffStableV2, TokenIdKeyHash,
-        TransactionSnarkWorkTStableV2, TransactionSnarkWorkTStableV2Proofs,
+        PrecomputedBlockProof, ProtocolVersionStableV2, StagedLedgerDiffDiffStableV2,
+        TokenIdKeyHash, TransactionSnarkWorkTStableV2, TransactionSnarkWorkTStableV2Proofs,
     },
 };
 use mina_signer::CompressedPubKey;
@@ -44,7 +44,7 @@ pub(crate) fn compressed(
     CompressedPubKey::try_from(public_key).map_err(|_| ConversionError::InvalidBigInt)
 }
 
-/// OCaml: <https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/lib/graphql/mina_graphql/types.ml#L2437-L2493>
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/bbb1ad8c1ceeab20f30d048edfa084e3a3270544/src/lib/graphql/mina_graphql/types.ml#L2483-L2552>
 #[derive(Debug)]
 pub(crate) struct GraphQLBlock {
     proof: Arc<MinaBaseProofStableV2>,
@@ -56,6 +56,8 @@ pub(crate) struct GraphQLBlock {
     transactions: GraphQLTransactions,
     command_transaction_count: i32,
     snark_jobs: Vec<GraphQLSnarkJob>,
+    current_protocol_version: GraphQLProtocolVersion,
+    proposed_protocol_version: Option<GraphQLProtocolVersion>,
 }
 
 #[crate::graphql::api::graphql_object(scalar = crate::graphql::scalars::MinaScalarValue, context = Context, name = "Block")]
@@ -107,6 +109,58 @@ impl GraphQLBlock {
 
     fn snark_jobs(&self) -> &[GraphQLSnarkJob] {
         &self.snark_jobs
+    }
+
+    /// Protocol version that the block was produced under
+    fn current_protocol_version(&self) -> &GraphQLProtocolVersion {
+        &self.current_protocol_version
+    }
+
+    #[graphql(
+        description = "Protocol version signalled by the block producer, if any. This is \
+                       carried in the block header outside of the protocol state, so it \
+                       is not covered by the state hash or the proof"
+    )]
+    fn proposed_protocol_version(&self) -> Option<&GraphQLProtocolVersion> {
+        self.proposed_protocol_version.as_ref()
+    }
+}
+
+/// A protocol version from a block header. The schema takes no description
+/// from this struct, and OCaml's type has none.
+///
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/bbb1ad8c1ceeab20f30d048edfa084e3a3270544/src/lib/graphql/mina_graphql/types.ml#L2469-L2481>
+#[derive(Debug, Clone)]
+pub(crate) struct GraphQLProtocolVersion(ProtocolVersionStableV2);
+
+impl From<&ProtocolVersionStableV2> for GraphQLProtocolVersion {
+    fn from(version: &ProtocolVersionStableV2) -> Self {
+        Self(version.clone())
+    }
+}
+
+/// A version part is an OCaml `int` on the wire, held in a `u64`, so its
+/// bits are those of an `i64`. Like OCaml's `int` field, it is printed
+/// whole, even past 32 bits.
+fn version_part(part: &mina_p2p_messages::number::UInt64) -> CommandNonceScalar {
+    CommandNonceScalar(part.0 as i64)
+}
+
+#[crate::graphql::api::graphql_object(scalar = crate::graphql::scalars::MinaScalarValue, context = Context, name = "ProtocolVersion")]
+impl GraphQLProtocolVersion {
+    /// Transaction version, changed by hard forks
+    fn transaction(&self) -> CommandNonceScalar {
+        version_part(&self.0.transaction)
+    }
+
+    /// Network version
+    fn network(&self) -> CommandNonceScalar {
+        version_part(&self.0.network)
+    }
+
+    /// Patch version
+    fn patch(&self) -> CommandNonceScalar {
+        version_part(&self.0.patch)
     }
 }
 
@@ -391,7 +445,7 @@ impl GraphQLBlock {
     /// frontier, `None` when it is not there (after a hard fork, or once the
     /// root has moved past it).
     ///
-    /// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/graphql/mina_graphql/mina_graphql.ml#L2092-L2141>
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/bbb1ad8c1ceeab20f30d048edfa084e3a3270544/src/lib/graphql/mina_graphql/mina_graphql.ml#L2452-L2503>
     pub(crate) fn genesis(
         block: ArcBlockWithHash,
         just_emitted_a_proof: Option<bool>,
@@ -415,6 +469,10 @@ impl GraphQLBlock {
             Self::with_transactions(block, just_emitted_a_proof, genesis_winner, transactions)?;
         genesis.snark_jobs = vec![];
         genesis.command_transaction_count = 0;
+        // As OCaml's `genesisBlock`: the daemon's version and no proposal,
+        // whatever the header holds.
+        genesis.current_protocol_version = (&PROTOCOL_VERSION).into();
+        genesis.proposed_protocol_version = None;
         Ok(genesis)
     }
 
@@ -448,6 +506,12 @@ impl GraphQLBlock {
                 .completed_works_iter()
                 .map(GraphQLSnarkJob::from)
                 .collect(),
+            current_protocol_version: (&block.header().current_protocol_version).into(),
+            proposed_protocol_version: block
+                .header()
+                .proposed_protocol_version_opt
+                .as_ref()
+                .map(Into::into),
         })
     }
 }
