@@ -565,6 +565,7 @@ fn fixture_status() -> mina_node::rpc::RpcNodeStatus {
             address: Some("10.23.0.5:8302".into()),
             incoming: false,
             is_libp2p: true,
+            agent_version: None,
             time: 0,
         }],
         resources_status: RpcNodeStatusResources {

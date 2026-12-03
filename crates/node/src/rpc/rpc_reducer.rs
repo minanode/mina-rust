@@ -1476,6 +1476,11 @@ pub fn collect_rpc_peers_info(state: &crate::State) -> Vec<RpcPeerInfo> {
                     connecting_details,
                     address: state.dial_opts.as_ref().map(|opts| opts.to_string()),
                     is_libp2p: state.is_libp2p,
+                    agent_version: state
+                        .identify
+                        .as_ref()
+                        .and_then(|identify| identify.agent_version.as_deref())
+                        .map(rpc_agent_version),
                     incoming,
                     best_tip: best_tip.map(|bt| bt.hash.clone()),
                     best_tip_height: best_tip.map(|bt| bt.height()),
@@ -1486,6 +1491,16 @@ pub fn collect_rpc_peers_info(state: &crate::State) -> Vec<RpcPeerInfo> {
             })
             .collect()
     })
+}
+
+/// `agent`, cut to at most [`super::RPC_PEER_AGENT_VERSION_MAX_LEN`] bytes at
+/// a character boundary.
+fn rpc_agent_version(agent: &str) -> String {
+    let mut end = agent.len().min(super::RPC_PEER_AGENT_VERSION_MAX_LEN);
+    while !agent.is_char_boundary(end) {
+        end -= 1;
+    }
+    agent[..end].to_owned()
 }
 
 fn connection_status_for_attempt(
@@ -1518,5 +1533,80 @@ mod d3f_tests {
             PeerConnectionStatus::Disconnected
         ));
         assert!(format!("{:?}", attempt.as_outgoing().unwrap()).contains("Timeout"));
+    }
+}
+
+#[cfg(test)]
+mod peer_info_tests {
+    use super::collect_rpc_peers_info;
+    use crate::{
+        p2p::{
+            identity::SecretKey, network::identify::P2pNetworkIdentify, P2pPeerState, P2pPeerStatus,
+        },
+        transaction_pool::submission_tests::fresh_state,
+    };
+
+    /// `/state/peers` gives the agent version each peer sent in Identify, and
+    /// none for a peer that sent no Identify message.
+    #[test]
+    fn peers_carry_the_agent_version_they_sent() {
+        let mut state = fresh_state();
+        state.p2p.initialize(&mina_core::MAINNET_CHAIN_ID).unwrap();
+        let peer = |byte: u8, agent_version: Option<&str>| {
+            let identify = agent_version.map(|agent| P2pNetworkIdentify {
+                protocol_version: Some("ipfs/0.1.0".to_owned()),
+                agent_version: Some(agent.to_owned()),
+                public_key: None,
+                listen_addrs: Vec::new(),
+                observed_addr: None,
+                protocols: Vec::new(),
+            });
+            let state = P2pPeerState {
+                is_libp2p: true,
+                dial_opts: None,
+                status: P2pPeerStatus::Disconnected {
+                    time: redux::Timestamp::ZERO,
+                },
+                identify,
+            };
+            (
+                SecretKey::from_bytes([byte; 32]).public_key().peer_id(),
+                state,
+            )
+        };
+        let ocaml = "github.com/codaprotocol/coda/tree/master/src/app/libp2p_helper";
+        // Identify allows 4 KiB; the RPC gives the first 128 bytes, cut at a
+        // character boundary.
+        let long = format!("a{}", "é".repeat(2000));
+        let peers = [
+            peer(1, Some("mina-rust/0.23.1")),
+            peer(2, Some(ocaml)),
+            peer(3, None),
+            peer(4, Some(&long)),
+        ];
+        let p2p = state.p2p.ready_mut().unwrap();
+        for (peer_id, peer_state) in peers.iter().cloned() {
+            p2p.peers.insert(peer_id, peer_state);
+        }
+
+        let info = collect_rpc_peers_info(&state);
+        let agent = |n: usize| {
+            info.iter()
+                .find(|peer| peer.peer_id == peers[n].0)
+                .unwrap()
+                .agent_version
+                .clone()
+        };
+        assert_eq!(info.len(), 4);
+        assert_eq!(agent(0).as_deref(), Some("mina-rust/0.23.1"));
+        assert_eq!(agent(1).as_deref(), Some(ocaml));
+        assert_eq!(agent(2), None);
+        let cut = agent(3).unwrap();
+        assert_eq!(cut.len(), 127);
+        assert!(long.starts_with(&cut));
+        assert_eq!(
+            super::rpc_agent_version(&"x".repeat(200)).len(),
+            crate::rpc::RPC_PEER_AGENT_VERSION_MAX_LEN
+        );
     }
 }
