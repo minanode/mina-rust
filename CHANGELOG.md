@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **API**: each peer in `/state/peers` and the operator `/status` has
+  `agent_version`, the agent version from its libp2p Identify message, cut to
+  128 bytes ([#74](https://github.com/minanode/mina-rust/pull/74))
 - **CLI**: `mina node --proposed-protocol-version NN.NN.NN`, or
   `MINA_PROPOSED_PROTOCOL_VERSION`, sets the version that produced blocks
   propose in place of the built-in 4.0.1, as OCaml 4.0.5's flag does. The node
