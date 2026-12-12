@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Header.protocol_version_status` does
   ([#73](https://github.com/minanode/mina-rust/pull/73))
 
+### Fixed
+
+- **Block producer**: the node now saves the verified confirmation count at
+  depth `k`, even when it catches up several blocks at once. The dashboard
+  adds “when last seen” to counts it can no longer verify
+  ([#75](https://github.com/minanode/mina-rust/pull/75))
+
 ## [0.23.1] - 2026-12-01
 
 0.23.1 fixes a bug that stopped a long-running node from adding gossiped
