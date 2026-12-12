@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ledger::AccountIndex;
-use mina_core::block::AppliedBlock;
+use mina_core::block::{AppliedBlock, ArcBlockWithHash};
 use mina_p2p_messages::v2;
 use serde::{Deserialize, Serialize};
 
@@ -281,9 +281,20 @@ impl BlockProducerStats {
         missed > 0
     }
 
-    pub fn new_best_chain(&mut self, time: redux::Timestamp, chain: &[AppliedBlock]) {
+    /// Retired roots precede the applied chain in height order. A disconnected
+    /// bootstrap has none, so it cannot confirm blocks it never checked.
+    pub fn new_best_chain(
+        &mut self,
+        time: redux::Timestamp,
+        chain: &[AppliedBlock],
+        retired: &[ArcBlockWithHash],
+    ) {
         let (best_tip, chain) = chain.split_last().unwrap();
         let root_block = chain.first().unwrap_or(best_tip);
+        let k = best_tip.constants().k.as_u32();
+        let oldest = retired
+            .first()
+            .unwrap_or_else(|| root_block.block_with_hash());
 
         self.committed(time, best_tip.hash());
 
@@ -291,7 +302,7 @@ impl BlockProducerStats {
         self.attempts
             .iter_mut()
             .rev()
-            .take_while(|v| v.won_slot.global_slot >= root_block.global_slot())
+            .take_while(|v| v.won_slot.global_slot >= oldest.global_slot())
             .filter(|attempt| {
                 matches!(
                     attempt.status,
@@ -304,22 +315,26 @@ impl BlockProducerStats {
                 let Some(block) = attempt.block.as_ref() else {
                     return;
                 };
-                let Some(i) = block.height.checked_sub(root_block.height()) else {
+                let Some(i) = block.height.checked_sub(oldest.height()) else {
                     return;
                 };
-
-                match chain.get(i as usize) {
+                let i = i as usize;
+                // A catch-up can retire this block without ever making it
+                // the root of a full window. Check its hash in either slice.
+                let observed = if i < retired.len() {
+                    retired.get(i)
+                } else {
+                    chain
+                        .get(i - retired.len())
+                        .map(AppliedBlock::block_with_hash)
+                };
+                match observed {
                     Some(b) if b.hash() == &block.hash => {
-                        let depth = best_tip.height().saturating_sub(block.height);
-                        // This is the last time a full frontier includes this block.
-                        // Persist that observation before it falls behind the root.
+                        let depth = best_tip.height().saturating_sub(block.height).min(k);
                         history_changed |= match attempt.status {
                             BlockProductionStatus::Canonical {
                                 last_observed_confirmations,
-                            } => {
-                                depth == best_tip.constants().k.as_u32()
-                                    && last_observed_confirmations != depth
-                            }
+                            } => depth == k && last_observed_confirmations != k,
                             _ => true,
                         };
                         attempt.status = BlockProductionStatus::Canonical {

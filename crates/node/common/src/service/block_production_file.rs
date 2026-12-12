@@ -253,7 +253,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mina_node::stats::block_producer::{BlockProductionAttempt, EpochStake};
+    use mina_core::block::{AppliedBlock, BlockWithHash};
+    use mina_node::{
+        stats::block_producer::{
+            BlockProductionAttempt, BlockProductionStatus, EpochStake, ProducedBlock,
+        },
+        transition_frontier::root_history::RootHistory,
+    };
+    use redux::Timestamp;
 
     fn stake() -> EpochStake {
         EpochStake {
@@ -337,12 +344,8 @@ mod tests {
         assert_eq!(next.vrf_evaluator[&8].won_slots, 1);
     }
 
-    #[test]
-    fn reaching_depth_k_saves_once_and_survives_a_restart_past_the_root() {
-        use mina_core::block::{AppliedBlock, BlockWithHash};
-        use mina_node::stats::block_producer::{BlockProductionStatus, ProducedBlock};
+    fn depth_fixture(at: usize) -> (Vec<AppliedBlock>, BlockProducerStats) {
         use mina_p2p_messages::{rpc::GetBestTipV2, rpc_kernel::PayloadBinprotReader, v2};
-        use redux::Timestamp;
 
         // Shorten the window on an OCaml block template so the test also
         // checks that the producer reads k from the chain.
@@ -353,7 +356,7 @@ mod tests {
             .data;
         block.header.protocol_state.body.constants.k = 3.into();
         let mut chain = Vec::new();
-        for i in 0..5u32 {
+        for i in 0..6u32 {
             let state = &mut block.header.protocol_state;
             let consensus = &mut state.body.consensus_state;
             consensus.blockchain_length = (100 + i).into();
@@ -367,24 +370,31 @@ mod tests {
             });
         }
         let mut attempt = attempts().remove(0);
+        attempt.won_slot.global_slot = chain[at].global_slot();
         attempt.status = BlockProductionStatus::Committed;
         attempt.block = Some(ProducedBlock {
-            hash: chain[0].hash().clone(),
-            height: chain[0].height(),
+            hash: chain[at].hash().clone(),
+            height: chain[at].height(),
             transactions: Default::default(),
             completed_works_count: 0,
             coinbase: 0,
             fees: 0,
             snark_fees: 0,
         });
-        let dir = tempfile::tempdir().unwrap();
-        let mut file = BlockProductionFile::new(dir.path());
         let mut stats = BlockProducerStats::default();
         stats.restore(BlockProductionHistory {
             attempts: vec![attempt],
             ..Default::default()
         });
-        stats.new_best_chain(Timestamp::ZERO, &chain[..2]);
+        (chain, stats)
+    }
+
+    #[test]
+    fn reaching_depth_k_saves_once_and_survives_a_restart_past_the_root() {
+        let (chain, mut stats) = depth_fixture(0);
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = BlockProductionFile::new(dir.path());
+        stats.new_best_chain(Timestamp::ZERO, &chain[..2], &[]);
         assert!(file.save(&stats).unwrap(), "first becomes canonical");
         file.flush();
 
@@ -392,7 +402,7 @@ mod tests {
         // the extra confirmations from the height difference alone.
         let mut skipped = BlockProducerStats::default();
         skipped.restore(file.load().unwrap().unwrap());
-        skipped.new_best_chain(Timestamp::ZERO, &chain[1..]);
+        skipped.new_best_chain(Timestamp::ZERO, &chain[1..5], &[]);
         assert!(matches!(
             skipped.collect_attempts()[0].status,
             BlockProductionStatus::Canonical {
@@ -400,23 +410,79 @@ mod tests {
             }
         ));
 
-        stats.new_best_chain(Timestamp::ZERO, &chain[..3]);
+        stats.new_best_chain(Timestamp::ZERO, &chain[..3], &[]);
         assert!(!file.save(&stats).unwrap(), "intermediate depth");
-        stats.new_best_chain(Timestamp::ZERO, &chain[..4]);
+        stats.new_best_chain(Timestamp::ZERO, &chain[..4], &[]);
         assert!(file.save(&stats).unwrap(), "verified depth k");
-        stats.new_best_chain(Timestamp::ZERO, &chain[..4]);
+        stats.new_best_chain(Timestamp::ZERO, &chain[..4], &[]);
         assert!(!file.save(&stats).unwrap(), "already saved at k");
         drop(file);
 
         let file = BlockProductionFile::new(dir.path());
         let mut restored = BlockProducerStats::default();
         restored.restore(file.load().unwrap().unwrap());
-        restored.new_best_chain(Timestamp::ZERO, &chain[1..]);
+        restored.new_best_chain(Timestamp::ZERO, &chain[1..5], &[]);
         assert!(matches!(
             restored.collect_attempts()[0].status,
             BlockProductionStatus::Canonical {
                 last_observed_confirmations: 3
             }
+        ));
+    }
+
+    #[test]
+    fn catching_up_past_k_saves_the_verified_retired_root_once() {
+        let (chain, mut stats) = depth_fixture(1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = BlockProductionFile::new(dir.path());
+        stats.new_best_chain(Timestamp::ZERO, &chain[..4], &[]);
+        assert!(file.save(&stats).unwrap());
+        file.flush();
+
+        // The tip jumps two blocks. The old root and our block both retire.
+        let mut history = RootHistory::default();
+        history.advance(&chain[..4], &chain[2].block);
+        stats.new_best_chain(Timestamp::ZERO, &chain[2..], history.newest(None));
+        assert!(file.save(&stats).unwrap());
+        stats.new_best_chain(Timestamp::ZERO, &chain[2..], history.newest(None));
+        assert!(!file.save(&stats).unwrap());
+        file.flush();
+        assert!(matches!(
+            file.load().unwrap().unwrap().attempts[0].status,
+            BlockProductionStatus::Canonical {
+                last_observed_confirmations: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn a_short_frontier_keeps_checking_a_retired_block_by_hash() {
+        let (chain, mut stats) = depth_fixture(0);
+        let mut history = RootHistory::default();
+        stats.new_best_chain(Timestamp::ZERO, &chain[..2], &[]);
+        let first = stats.revision();
+        history.advance(&chain[..2], &chain[1].block);
+        stats.new_best_chain(Timestamp::ZERO, &chain[1..3], history.newest(None));
+        assert_eq!(stats.revision(), first);
+        history.advance(&chain[1..3], &chain[2].block);
+        stats.new_best_chain(Timestamp::ZERO, &chain[2..4], history.newest(None));
+        assert_ne!(stats.revision(), first);
+        assert!(matches!(
+            stats.collect_attempts()[0].status,
+            BlockProductionStatus::Canonical {
+                last_observed_confirmations: 3
+            }
+        ));
+
+        // A different hash at the same retired height cannot earn that depth.
+        let mut other = stats.history();
+        other.attempts[0].block.as_mut().unwrap().hash = chain[1].hash().clone();
+        let mut rival = BlockProducerStats::default();
+        rival.restore(other);
+        rival.new_best_chain(Timestamp::ZERO, &chain[2..4], history.newest(None));
+        assert!(matches!(
+            &rival.collect_attempts()[0].status,
+            BlockProductionStatus::Orphaned { orphaned_by } if orphaned_by == chain[0].hash()
         ));
     }
 

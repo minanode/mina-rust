@@ -184,12 +184,18 @@ impl Stats {
         self
     }
 
-    pub fn new_best_chain(&mut self, time: Timestamp, chain: &[AppliedBlock]) -> &mut Self {
+    pub fn new_best_chain(
+        &mut self,
+        time: Timestamp,
+        chain: &[AppliedBlock],
+        retired: &[ArcBlockWithHash],
+    ) -> &mut Self {
         let best_tip = chain.last().unwrap().block_with_hash();
         self.action_stats
             .new_best_tip(time, best_tip.height(), best_tip.hash().clone());
         self.sync_stats.synced(time);
-        self.block_producer_stats.new_best_chain(time, chain);
+        self.block_producer_stats
+            .new_best_chain(time, chain, retired);
         self
     }
 

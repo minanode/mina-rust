@@ -145,10 +145,9 @@ export function Producing({ stats }: { stats: ProducerStats }) {
   const { status } = useNodeStatus();
   const uptime = status.data?.uptimeSecs ?? null;
   const network = status.data?.network ?? null;
-  const rootHeight = status.data?.root?.height;
   const reports = React.useMemo(
-    () => attemptReports(stats, uptime, undefined, rootHeight),
-    [stats, uptime, rootHeight],
+    () => attemptReports(stats, uptime),
+    [stats, uptime],
   );
   const startedMs = startedAt(stats, uptime);
   // The scheduled attempt's slot first: it left futureWonSlots. One the run

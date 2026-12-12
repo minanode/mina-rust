@@ -65,6 +65,9 @@ export interface VrfEpoch {
 
 export interface ProducerStats {
   publicKey: string | null;
+  /** Applied frontier in the same snapshot as the attempts. Older nodes omit it. */
+  rootHeight: number | null;
+  bestTipHeight: number | null;
   currentTimeMs: number | null;
   currentGlobalSlot: number | null;
   currentEpoch: number | null;
@@ -169,6 +172,8 @@ export function parseProducerStats(raw: unknown): ProducerStats | null {
   const total = num(vrf?.total_slots);
   return {
     publicKey: str(s.public_key),
+    rootHeight: num(s.root_height),
+    bestTipHeight: num(s.best_tip_height),
     currentTimeMs: nanosToMs(s.current_time),
     currentGlobalSlot: num(s.current_global_slot),
     currentEpoch: num(s.current_epoch),

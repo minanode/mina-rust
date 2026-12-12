@@ -132,8 +132,9 @@ export interface ReportContext {
   /** When the node's latest run began (now less its uptime); null if not
    * known. */
   startedMs: number | null;
-  /** Blocks below the frontier root no longer get depth updates. */
-  rootHeight?: number;
+  /** Bounds of the applied chain when the attempts were read. */
+  rootHeight?: number | null;
+  bestTipHeight?: number | null;
   slotMs?: number;
   /** The won slots this run has found ahead (`futureWonSlots`). */
   aheadSlots?: ReadonlySet<number>;
@@ -323,11 +324,15 @@ export function attemptReport(a: Attempt, ctx: ReportContext): AttemptReport {
           : a.confirmations >= CONFIRMATIONS
             ? `${a.confirmations} blocks on top`
             : `${a.confirmations} of ${CONFIRMATIONS} blocks on top`;
+      // During bootstrap the tip can still be genesis. A restored count
+      // is only current if the applied chain covers the block and its depth.
       if (
         note &&
-        ctx.rootHeight != null &&
-        a.block?.height != null &&
-        a.block.height < ctx.rootHeight
+        (ctx.rootHeight == null ||
+          ctx.bestTipHeight == null ||
+          a.block?.height == null ||
+          a.block.height < ctx.rootHeight ||
+          ctx.bestTipHeight - a.block.height !== a.confirmations)
       ) {
         note += " when last seen";
       }
@@ -469,11 +474,11 @@ export function attemptReports(
   stats: ProducerStats,
   uptimeSecs: number | null | undefined,
   nowMs: number = stats.currentTimeMs ?? Date.now(),
-  rootHeight?: number,
 ): AttemptReport[] {
   const ctx: ReportContext = {
     nowMs,
-    rootHeight,
+    rootHeight: stats.rootHeight,
+    bestTipHeight: stats.bestTipHeight,
     startedMs: startedAt(stats, uptimeSecs),
     slotMs: slotDurationMs(stats),
     aheadSlots: new Set(

@@ -387,6 +387,7 @@ fn synced_effects<S: crate::Service>(
 ) {
     let TransitionFrontierState {
         best_chain,
+        root_history,
         chain_diff,
         ..
     } = &store.state.get().transition_frontier;
@@ -395,7 +396,7 @@ fn synced_effects<S: crate::Service>(
         return;
     };
     if let Some(stats) = store.service.stats() {
-        stats.new_best_chain(meta.time(), best_chain);
+        stats.new_best_chain(meta.time(), best_chain, root_history.newest(None));
     }
 
     let chain_diff = chain_diff.clone();
