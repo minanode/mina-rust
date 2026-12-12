@@ -132,6 +132,8 @@ export interface ReportContext {
   /** When the node's latest run began (now less its uptime); null if not
    * known. */
   startedMs: number | null;
+  /** Blocks below the frontier root no longer get depth updates. */
+  rootHeight?: number;
   slotMs?: number;
   /** The won slots this run has found ahead (`futureWonSlots`). */
   aheadSlots?: ReadonlySet<number>;
@@ -321,7 +323,14 @@ export function attemptReport(a: Attempt, ctx: ReportContext): AttemptReport {
           : a.confirmations >= CONFIRMATIONS
             ? `${a.confirmations} blocks on top`
             : `${a.confirmations} of ${CONFIRMATIONS} blocks on top`;
-      // The row says how many blocks are on top.
+      if (
+        note &&
+        ctx.rootHeight != null &&
+        a.block?.height != null &&
+        a.block.height < ctx.rootHeight
+      ) {
+        note += " when last seen";
+      }
       reason =
         a.confirmations === null
           ? "In the best chain."
@@ -460,9 +469,11 @@ export function attemptReports(
   stats: ProducerStats,
   uptimeSecs: number | null | undefined,
   nowMs: number = stats.currentTimeMs ?? Date.now(),
+  rootHeight?: number,
 ): AttemptReport[] {
   const ctx: ReportContext = {
     nowMs,
+    rootHeight,
     startedMs: startedAt(stats, uptimeSecs),
     slotMs: slotDurationMs(stats),
     aheadSlots: new Set(

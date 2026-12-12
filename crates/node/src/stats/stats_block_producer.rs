@@ -23,8 +23,8 @@ pub struct BlockProducerStats {
     pub vrf_evaluator: BTreeMap<u32, VrfEvaluatorStats>,
     pub blocks_produced: u64,
     pub blocks_failed: u64,
-    /// Changes whenever an attempt's status does (not its confirmations), or
-    /// an epoch's evaluation starts: the history is saved then.
+    /// Save on status changes, when a canonical block reaches depth k,
+    /// and when an epoch's evaluation starts.
     #[serde(default)]
     revision: u64,
     /// Only schedules from a previous run may expire without a producer action.
@@ -287,7 +287,7 @@ impl BlockProducerStats {
 
         self.committed(time, best_tip.hash());
 
-        let mut status_changed = false;
+        let mut history_changed = false;
         self.attempts
             .iter_mut()
             .rev()
@@ -310,18 +310,25 @@ impl BlockProducerStats {
 
                 match chain.get(i as usize) {
                     Some(b) if b.hash() == &block.hash => {
-                        if !matches!(attempt.status, BlockProductionStatus::Canonical { .. }) {
-                            status_changed = true;
-                        }
+                        let depth = best_tip.height().saturating_sub(block.height);
+                        // This is the last time a full frontier includes this block.
+                        // Persist that observation before it falls behind the root.
+                        history_changed |= match attempt.status {
+                            BlockProductionStatus::Canonical {
+                                last_observed_confirmations,
+                            } => {
+                                depth == best_tip.constants().k.as_u32()
+                                    && last_observed_confirmations != depth
+                            }
+                            _ => true,
+                        };
                         attempt.status = BlockProductionStatus::Canonical {
-                            last_observed_confirmations: best_tip
-                                .height()
-                                .saturating_sub(block.height),
+                            last_observed_confirmations: depth,
                         };
                     }
                     Some(b) => {
                         if !matches!(attempt.status, BlockProductionStatus::Orphaned { .. }) {
-                            status_changed = true;
+                            history_changed = true;
                         }
                         attempt.status = BlockProductionStatus::Orphaned {
                             orphaned_by: b.hash().clone(),
@@ -330,7 +337,7 @@ impl BlockProducerStats {
                     None => {}
                 }
             });
-        if status_changed {
+        if history_changed {
             self.changed();
         }
     }

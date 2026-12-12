@@ -57,6 +57,30 @@ test("each recorded attempt has its outcome in words", () => {
   expect(bySlot(62777).reason).toMatch(/#579109/);
 });
 
+test("only depths below the root are labelled as historical", () => {
+  const attempts = attemptReports(stats, 1, undefined, 579098);
+  const at = (height: number) =>
+    attempts.find(r => r.attempt.block?.height === height)!;
+  expect(at(579091).previousRun).toBe(true);
+  expect(at(579091).note).toBe("19 blocks on top when last seen");
+  expect(at(579098).note).toBe("12 of 15 blocks on top");
+  expect(at(579102).note).toBe("8 of 15 blocks on top");
+
+  const block = at(579091).attempt;
+  const ctx = {
+    nowMs: stats.currentTimeMs!,
+    startedMs: null,
+    rootHeight: 579092,
+  };
+  expect(attemptReport({ ...block, confirmations: 290 }, ctx).note).toBe(
+    "290 blocks on top when last seen",
+  );
+  expect(attemptReport({ ...block, confirmations: 1 }, ctx)).toMatchObject({
+    label: "Pending",
+    note: "1 of 15 blocks on top when last seen",
+  });
+});
+
 test("a canonical block's stages, against its slot", () => {
   const r = bySlot(62736);
   expect(r.stages.map(s => s.state)).toEqual(Array(7).fill("done"));

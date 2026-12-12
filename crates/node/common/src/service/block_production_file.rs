@@ -1,8 +1,8 @@
 //! The block producer's history in the work directory (F-producer): the
 //! newest attempts and epoch evaluation stats, so that the dashboard's
 //! producer page keeps its history, and the blocks' fate, across a restart.
-//! Saved on every change of an attempt's status and when an epoch's
-//! evaluation starts, never more than
+//! Saved on status changes, when a canonical block reaches depth k and
+//! when an epoch's evaluation starts. Keeps at most
 //! [`MAX_SAVED_ATTEMPTS`](mina_node::stats::block_producer::MAX_SAVED_ATTEMPTS)
 //! attempts. Readable by the user only, like the VRF cache: a scheduled
 //! attempt discloses the next won slot.
@@ -335,6 +335,89 @@ mod tests {
         let mut next = BlockProducerStats::default();
         next.restore(history);
         assert_eq!(next.vrf_evaluator[&8].won_slots, 1);
+    }
+
+    #[test]
+    fn reaching_depth_k_saves_once_and_survives_a_restart_past_the_root() {
+        use mina_core::block::{AppliedBlock, BlockWithHash};
+        use mina_node::stats::block_producer::{BlockProductionStatus, ProducedBlock};
+        use mina_p2p_messages::{rpc::GetBestTipV2, rpc_kernel::PayloadBinprotReader, v2};
+        use redux::Timestamp;
+
+        // Shorten the window on an OCaml block template so the test also
+        // checks that the producer reads k from the chain.
+        let bytes = include_bytes!("../../../../p2p-messages/tests/files/mesa/get_best_tip_v3.bin");
+        let mut block = GetBestTipV2::response_payload(&mut bytes.as_slice())
+            .unwrap()
+            .unwrap()
+            .data;
+        block.header.protocol_state.body.constants.k = 3.into();
+        let mut chain = Vec::new();
+        for i in 0..5u32 {
+            let state = &mut block.header.protocol_state;
+            let consensus = &mut state.body.consensus_state;
+            consensus.blockchain_length = (100 + i).into();
+            consensus.curr_global_slot_since_hard_fork.slot_number =
+                v2::MinaNumbersGlobalSlotSinceHardForkMStableV1::SinceHardFork((62736 + i).into());
+            let next = BlockWithHash::try_new(Arc::new(block.clone())).unwrap();
+            block.header.protocol_state.previous_state_hash = next.hash().clone();
+            chain.push(AppliedBlock {
+                block: next,
+                just_emitted_a_proof: false,
+            });
+        }
+        let mut attempt = attempts().remove(0);
+        attempt.status = BlockProductionStatus::Committed;
+        attempt.block = Some(ProducedBlock {
+            hash: chain[0].hash().clone(),
+            height: chain[0].height(),
+            transactions: Default::default(),
+            completed_works_count: 0,
+            coinbase: 0,
+            fees: 0,
+            snark_fees: 0,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = BlockProductionFile::new(dir.path());
+        let mut stats = BlockProducerStats::default();
+        stats.restore(BlockProductionHistory {
+            attempts: vec![attempt],
+            ..Default::default()
+        });
+        stats.new_best_chain(Timestamp::ZERO, &chain[..2]);
+        assert!(file.save(&stats).unwrap(), "first becomes canonical");
+        file.flush();
+
+        // A node offline until the root passed this block cannot verify
+        // the extra confirmations from the height difference alone.
+        let mut skipped = BlockProducerStats::default();
+        skipped.restore(file.load().unwrap().unwrap());
+        skipped.new_best_chain(Timestamp::ZERO, &chain[1..]);
+        assert!(matches!(
+            skipped.collect_attempts()[0].status,
+            BlockProductionStatus::Canonical {
+                last_observed_confirmations: 1
+            }
+        ));
+
+        stats.new_best_chain(Timestamp::ZERO, &chain[..3]);
+        assert!(!file.save(&stats).unwrap(), "intermediate depth");
+        stats.new_best_chain(Timestamp::ZERO, &chain[..4]);
+        assert!(file.save(&stats).unwrap(), "verified depth k");
+        stats.new_best_chain(Timestamp::ZERO, &chain[..4]);
+        assert!(!file.save(&stats).unwrap(), "already saved at k");
+        drop(file);
+
+        let file = BlockProductionFile::new(dir.path());
+        let mut restored = BlockProducerStats::default();
+        restored.restore(file.load().unwrap().unwrap());
+        restored.new_best_chain(Timestamp::ZERO, &chain[1..]);
+        assert!(matches!(
+            restored.collect_attempts()[0].status,
+            BlockProductionStatus::Canonical {
+                last_observed_confirmations: 3
+            }
+        ));
     }
 
     #[test]
