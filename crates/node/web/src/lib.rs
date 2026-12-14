@@ -71,6 +71,7 @@ pub fn webrtc_peer_stats() -> js_sys::Promise {
 /// Automatically run after wasm is loaded.
 #[wasm_bindgen(start)]
 fn main() {
+    memory::reserve();
     thread::main_thread_init();
     wasm_bindgen_futures::spawn_local(async {
         console_error_panic_hook::set_once();
