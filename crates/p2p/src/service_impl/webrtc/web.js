@@ -47,6 +47,19 @@ export function labelWebrtcConnection(connection, peerId) {
   peerIds.set(connection, peerId);
 }
 
+/** Whether the connection's active ICE config includes a TURN server. */
+export function webrtcConnectionHasTurn(connection) {
+  try {
+    const servers = connection.getConfiguration()?.iceServers ?? [];
+    return servers.some(server => {
+      const urls = typeof server?.urls === "string" ? [server.urls] : (server?.urls ?? []);
+      return urls.some(url => typeof url === "string" && /^turns?:/i.test(url));
+    });
+  } catch {
+    return false;
+  }
+}
+
 /** The route, round-trip time and bytes of a connection's selected
  * candidate pair. Only candidate types leave here: never an address. */
 function routeStats(report) {
