@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-15
+
+0.24.0 syncs a new node faster, native and in the browser. The web node reserves
+its memory at the start, which avoids a crash during a sync. Every check on
+blocks, ledgers and proofs is the same. See
+[the release notes](docs/release/0.24.0.md).
+
 ### Added
 
 - **CLI**: `mina node --sync-requests-per-peer N`, or
