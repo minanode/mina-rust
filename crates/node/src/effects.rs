@@ -251,7 +251,7 @@ pub(crate) fn bootstrap_best_tip_requests(
                     .is_none_or(|last| last < peer.connected_since);
             let refresh = no_target && peer.best_tip.as_ref().is_none_or(stale_hint);
             (new_peer || refresh)
-                && peer.channels.rpc.can_send_request()
+                && peer.channels.can_send_rpc(&P2pRpcRequest::BestTipWithProof)
                 && p2p.is_best_tip_request_within_budget(peer_id, time)
         })
         .map(|(peer_id, peer)| (*peer_id, peer.channels.next_local_rpc_id()))

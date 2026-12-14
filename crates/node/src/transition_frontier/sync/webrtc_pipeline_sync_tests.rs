@@ -160,8 +160,8 @@ fn a_webrtc_peer_takes_five_ledger_queries_at_once() {
         (0..crate::p2p::channels::rpc::MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS as u64)
             .collect::<Vec<_>>()
     );
-    // While libp2p has pipelined ledger queries in flight, non-ledger RPCs
-    // wait for them to drain.
+    // Another request waits: the slot is taken, and only ledger queries are
+    // pipelined.
     assert!(!P2pChannelsRpcAction::RequestSend {
         peer_id: peer,
         id: 4,

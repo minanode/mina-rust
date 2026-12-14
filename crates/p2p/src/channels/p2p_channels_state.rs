@@ -166,10 +166,18 @@ impl P2pChannelsState {
     }
 
     /// Whether `request` may go to the peer now.
+    ///
+    /// While a libp2p peer has pipelined requests, its free slot takes no
+    /// other kind but a best tip request. That one can't wait for the pipeline
+    /// to empty: the ledger sync keeps filling it, and a better best tip may
+    /// need its chain proof meanwhile.
     pub fn can_send_rpc(&self, request: &P2pRpcRequest) -> bool {
         if self.rpc_pipeline.is_libp2p
             && !self.rpc_pipeline.requests.is_empty()
-            && !matches!(request, P2pRpcRequest::LedgerQuery(..))
+            && !matches!(
+                request,
+                P2pRpcRequest::LedgerQuery(..) | P2pRpcRequest::BestTipWithProof
+            )
             && !(self.rpc_pipeline.is_ocaml_pipeline()
                 && matches!(request, P2pRpcRequest::Block(..))
                 && !self.has_unanswered_block_rpc())

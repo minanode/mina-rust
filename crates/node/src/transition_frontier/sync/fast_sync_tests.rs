@@ -8,10 +8,14 @@ use super::{
 use crate::{
     ledger::LedgerAddress,
     p2p::{
-        channels::rpc::{P2pChannelsRpcAction, P2pChannelsRpcState, P2pRpcPipeline},
+        channels::rpc::{P2pChannelsRpcAction, P2pChannelsRpcState, P2pRpcPipeline, P2pRpcRequest},
         PeerId,
     },
     transition_frontier::{
+        candidate::{
+            TransitionFrontierCandidateAction as CandidateAction, TransitionFrontierCandidateState,
+            TransitionFrontierCandidateStatus,
+        },
         sync::ledger::snarked::{
             LedgerAddressQueryPending, PeerRpcState,
             TransitionFrontierSyncLedgerSnarkedAction as SnarkedAction,
@@ -71,6 +75,76 @@ fn an_ocaml_peer_gets_no_more_requests_than_the_limit() {
         assert_eq!(pending_rpc_ids(&state, &peer).len(), max);
         let channels = &state.p2p.get_ready_peer(&peer).unwrap().channels;
         assert_eq!(channels.sync_request_room(), 0);
+        assert!(!channels.can_send_sync_request());
+    }
+}
+
+/// A better tip on a parent we lack needs a chain proof, and the only peer
+/// still owes us ledger answers. It is asked as soon as its slot is free,
+/// beside the pipelined queries, and only counts as asked once the request
+/// went out: no peer is asked twice for one block.
+#[test]
+fn a_chain_proof_is_asked_for_beside_pipelined_ledger_queries() {
+    for ocaml in [false, true] {
+        let (mut state, peer) = node(true, 64);
+        if ocaml {
+            pipeline(&mut state, peer).set_ocaml_peer();
+            confirm(&mut state, peer);
+        }
+        let now = at(1_000);
+        run(&mut state, SnarkedAction::PeersQuery, now);
+        let limit = pipeline(&mut state, peer).peer_limit;
+        assert_eq!(pending_rpc_ids(&state, &peer).len(), limit);
+
+        let mut template = template_block();
+        let consensus = &mut template.header.protocol_state.body.consensus_state;
+        consensus.blockchain_length = consensus
+            .blockchain_length
+            .as_u32()
+            .saturating_add(2)
+            .into();
+        let missing = block(&template, 101, None, 7);
+        let better = block(&template, 102, Some(&missing), 7);
+        let mut candidates = serde_json::to_value(&state.transition_frontier.candidates).unwrap();
+        candidates["ordered"] = serde_json::json!([TransitionFrontierCandidateState {
+            block: better,
+            status: TransitionFrontierCandidateStatus::SnarkVerifySuccess { time: at(0) },
+            chain_proof: None,
+            chain_proof_asked: Default::default(),
+        }]);
+        state.transition_frontier.candidates = serde_json::from_value(candidates).unwrap();
+
+        let asked = |state: &crate::State| {
+            let candidates = &state.transition_frontier.candidates;
+            !candidates
+                .best_verified()
+                .unwrap()
+                .chain_proof_asked
+                .is_empty()
+        };
+        let slot_has_best_tip_request = |state: &crate::State| {
+            let channels = &state.p2p.get_ready_peer(&peer).unwrap().channels;
+            let request = channels.rpc.pending_local_rpc();
+            matches!(request, Some(P2pRpcRequest::BestTipWithProof))
+        };
+
+        // Nothing to ask with while the slot is taken.
+        run(&mut state, CandidateAction::ChainProofPeersQuery, now);
+        assert!(!asked(&state) && !slot_has_best_tip_request(&state));
+
+        // The slot's query is answered first, the others still wait.
+        let first = P2pChannelsRpcAction::ResponseReceived {
+            peer_id: peer,
+            id: 0,
+            response: None,
+        };
+        run(&mut state, first, now);
+        assert_eq!(pipeline(&mut state, peer).requests.len(), limit - 1);
+        assert!(slot_has_best_tip_request(&state), "ocaml: {ocaml}");
+        assert!(asked(&state));
+        // No more ledger queries until the best tip is in.
+        let channels = &state.p2p.get_ready_peer(&peer).unwrap().channels;
+        assert_eq!(channels.unanswered_rpc_ids().count(), limit);
         assert!(!channels.can_send_sync_request());
     }
 }

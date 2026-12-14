@@ -36,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time on a fast connection. It asks each OCaml peer for up to 16 ledger parts
   at once, fetches the staged ledger and the next blocks early, and hashes
   ledgers faster. The checks on blocks, ledgers and proofs are the same
-  ([#76](https://github.com/minanode/mina-rust/pull/76))
+  ([#76](https://github.com/minanode/mina-rust/pull/76),
+  [#79](https://github.com/minanode/mina-rust/pull/79))
 - **P2P**: the node sends `mina-rust/<version>` as its libp2p identify agent
   version, in place of `mina`, so a peer can tell which client and release it
   talks to ([#73](https://github.com/minanode/mina-rust/pull/73))
