@@ -571,16 +571,18 @@ impl TransitionFrontierSyncLedgerStagedState {
                     target: target.clone(),
                     needed_protocol_states: parts
                         .as_ref()
-                        .map(|parts| &parts.needed_blocks)
-                        .unwrap_or(&List::new())
-                        .iter()
-                        .filter_map(|block| {
-                            Some((
-                                v2::StateHash::from_fp(MinaHash::try_hash(block).ok()?),
-                                block.clone(),
-                            ))
+                        .and_then(|parts| {
+                            let hashes = parts.needed_block_hashes().ok()?;
+                            Some(
+                                hashes
+                                    .iter()
+                                    .copied()
+                                    .zip(parts.needed_blocks.iter().cloned())
+                                    .map(|(fp, block)| (v2::StateHash::from_fp(fp), block))
+                                    .collect(),
+                            )
                         })
-                        .collect(),
+                        .unwrap_or_default(),
                 };
             }
         }

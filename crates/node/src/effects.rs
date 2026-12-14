@@ -70,6 +70,19 @@ pub fn effects<S: Service>(store: &mut Store<S>, action: ActionWithMeta) {
             if store.state().p2p.ready().is_some() {
                 // Within the best tip budget, and once per peer per candidate.
                 store.dispatch(TransitionFrontierCandidateAction::ChainProofPeersQuery);
+                let prefetch_due = store
+                    .state()
+                    .transition_frontier
+                    .prefetch
+                    .last_poll_at
+                    .is_none_or(|t| {
+                        meta.time()
+                            .checked_sub(t)
+                            .is_some_and(|d| d >= std::time::Duration::from_millis(25))
+                    });
+                if prefetch_due {
+                    store.dispatch(TransitionFrontierAction::PrefetchPoll);
+                }
                 p2p_request_best_tips_of_new_peers(store);
                 p2p_request_transactions_if_needed(store);
                 p2p_request_snarks_if_needed(store);

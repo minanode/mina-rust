@@ -663,6 +663,7 @@ const KEPT_VALUE_ARGS: &[&str] = &[
     "log_file_count",
     "peers",
     "max_peers",
+    "sync_requests_per_peer",
     "run_snarker",
     "snarker_fee",
     "snarker_strategy",

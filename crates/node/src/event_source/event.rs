@@ -63,6 +63,7 @@ impl Event {
             Self::Ledger(LedgerEvent::Write(_)) => "LedgerWrite",
             Self::Ledger(LedgerEvent::Read(..)) => "LedgerRead",
             Self::Ledger(LedgerEvent::TransactionPoolAccounts { .. }) => "TransactionPoolAccounts",
+            Self::Ledger(LedgerEvent::SyncAccountsSet { .. }) => "LedgerSyncAccountsSet",
             Self::Snark(SnarkEvent::BlockVerify(..)) => "SnarkBlockVerify",
             Self::Snark(SnarkEvent::BlockVerifyMeasured { .. }) => "SnarkBlockVerifyMeasured",
             Self::Snark(SnarkEvent::WorkVerify(..)) => "SnarkWorkVerify",

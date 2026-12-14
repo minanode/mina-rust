@@ -22,7 +22,7 @@ use mina_node::{
         identity::SecretKey as P2pSecretKey, P2pLimits, P2pMeshsubConfig, P2pTimeouts,
     },
     service::Recorder,
-    snark::{get_srs, BlockVerifier, TransactionVerifier, VerifierSRS},
+    snark::{get_srs, BlockVerifier, LazyVerifierSRS, TransactionVerifier},
     transition_frontier::{
         archive::archive_config::ArchiveConfig, genesis::GenesisConfig,
         persist::TransitionFrontierPersistConfig,
@@ -67,7 +67,7 @@ pub struct NodeBuilder {
     /// Service builder for I/O components.
     service: NodeServiceBuilder,
     /// If `Some`, uses provided SRS. If `None`, `get_srs()` in `build()`.
-    verifier_srs: Option<Arc<VerifierSRS>>,
+    verifier_srs: Option<LazyVerifierSRS>,
     /// If `Some`, uses provided index. If `None`, `BlockVerifier::make()` in `build()`.
     block_verifier_index: Option<BlockVerifier>,
     /// If `Some`, uses provided. If `None`, `TransactionVerifier::make()` in `build()`.
@@ -295,6 +295,12 @@ impl NodeBuilder {
 
     pub fn p2p_max_peers(&mut self, limit: usize) -> &mut Self {
         self.p2p.limits = self.p2p.limits.with_max_peers(Some(limit));
+        self
+    }
+
+    /// The most sync requests kept unanswered with one libp2p peer.
+    pub fn p2p_sync_requests_per_peer(&mut self, limit: usize) -> &mut Self {
+        self.p2p.limits = self.p2p.limits.with_sync_requests_per_peer(Some(limit));
         self
     }
 
@@ -527,8 +533,8 @@ impl NodeBuilder {
     }
 
     /// Set verifier srs. If not set, default will be used.
-    pub fn verifier_srs(&mut self, srs: Arc<VerifierSRS>) -> &mut Self {
-        self.verifier_srs = Some(srs);
+    pub fn verifier_srs(&mut self, srs: impl Into<LazyVerifierSRS>) -> &mut Self {
+        self.verifier_srs = Some(srs.into());
         self
     }
 
@@ -599,21 +605,26 @@ impl NodeBuilder {
             self.p2p.initial_peers = default_peers();
         }
 
-        self.p2p.initial_peers = self
+        let filtered: Vec<_> = self
             .p2p
             .initial_peers
             .into_iter()
             .filter(|opts| *opts.peer_id() != p2p_sec_key.public_key().peer_id())
-            .filter_map(|opts| match opts {
-                P2pConnectionOutgoingInitOpts::LibP2P(mut opts) => {
-                    opts.host = opts.host.resolve()?;
-                    Some(P2pConnectionOutgoingInitOpts::LibP2P(opts))
-                }
-                x => Some(x),
-            })
             .collect();
+        self.p2p.initial_peers = resolve_parallel(filtered, |opts| match opts {
+            P2pConnectionOutgoingInitOpts::LibP2P(mut opts) => {
+                opts.host = opts.host.resolve()?;
+                Some(P2pConnectionOutgoingInitOpts::LibP2P(opts))
+            }
+            x => Some(x),
+        })
+        .into_iter()
+        .flatten()
+        .collect();
 
-        let srs = self.verifier_srs.unwrap_or_else(get_srs);
+        let srs = self
+            .verifier_srs
+            .unwrap_or_else(|| LazyVerifierSRS::ready(get_srs()));
         let block_verifier_index = self
             .block_verifier_index
             .unwrap_or_else(BlockVerifier::make);
@@ -732,6 +743,7 @@ fn peers_from_reader(
     read: impl Read,
 ) -> anyhow::Result<()> {
     let reader = BufReader::new(read);
+    let mut parsed = Vec::new();
     for line in reader.lines() {
         let line = line.context("reading line")?;
         let trimmed = line.trim();
@@ -739,18 +751,67 @@ fn peers_from_reader(
             continue;
         }
         match trimmed.parse::<P2pConnectionOutgoingInitOpts>() {
-            Ok(opts) => {
-                if let Some(opts) = opts.with_host_resolved() {
-                    peers.push(opts);
-                } else {
-                    mina_core::warn!(
-                        "Peer address name resolution failed, skipping: {:?}",
-                        trimmed
-                    );
-                }
-            }
+            Ok(opts) => parsed.push((trimmed.to_owned(), opts)),
             Err(e) => mina_core::warn!("Peer address parse error: {:?}", e),
         }
     }
+    let resolved = resolve_parallel(parsed, |(raw, opts)| (raw, opts.with_host_resolved()));
+    for (raw, opts) in resolved {
+        if let Some(opts) = opts {
+            peers.push(opts);
+        } else {
+            mina_core::warn!("Peer address name resolution failed, skipping: {:?}", raw);
+        }
+    }
     Ok(())
+}
+
+const MAX_PEER_RESOLVE_THREADS: usize = 16;
+
+fn resolve_parallel<T: Send, R: Send, F: Fn(T) -> R + Sync>(items: Vec<T>, f: F) -> Vec<R> {
+    if items.len() <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let slots: Vec<std::sync::Mutex<Option<T>>> = items
+        .into_iter()
+        .map(|item| std::sync::Mutex::new(Some(item)))
+        .collect();
+    let results: Vec<std::sync::Mutex<Option<R>>> = (0..slots.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = slots.len().min(MAX_PEER_RESOLVE_THREADS);
+    let run_worker = || loop {
+        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(slot) = slots.get(idx) else {
+            break;
+        };
+        if let Some(item) = slot.lock().ok().and_then(|mut g| g.take()) {
+            let res = f(item);
+            if let Ok(mut out) = results[idx].lock() {
+                *out = Some(res);
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        let mut spawned = 0usize;
+        for _ in 0..workers {
+            if std::thread::Builder::new()
+                .name("peer-dns-resolve".into())
+                .spawn_scoped(s, &run_worker)
+                .is_ok()
+            {
+                spawned += 1;
+            } else {
+                break;
+            }
+        }
+        if spawned == 0 {
+            run_worker();
+        }
+    });
+    results
+        .into_iter()
+        .filter_map(|m| m.into_inner().ok().flatten())
+        .collect()
 }

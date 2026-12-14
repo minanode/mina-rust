@@ -64,6 +64,85 @@ pub enum TransitionFrontierAction {
     GenesisLedgersLoadError {
         error: String,
     },
+    /// Speculatively prefetch root staged ledger parts and catch-up blocks
+    /// while snarked ledgers are syncing.
+    #[action_event(level = trace)]
+    #[from(ignore)]
+    PrefetchPoll,
+    #[action_event(level = trace)]
+    #[from(ignore)]
+    PrefetchStagedPartsPending {
+        block_hash: StateHash,
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+        is_streaming: bool,
+    },
+    #[action_event(level = debug)]
+    #[from(ignore)]
+    PrefetchStagedPartsSuccess {
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+        parts: Arc<crate::p2p::channels::rpc::StagedLedgerAuxAndPendingCoinbases>,
+    },
+    #[action_event(level = debug)]
+    #[from(ignore)]
+    PrefetchStagedPartsError {
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+    },
+    #[action_event(level = trace)]
+    #[from(ignore)]
+    PrefetchBlockPending {
+        block_hash: StateHash,
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+    },
+    #[action_event(level = trace)]
+    #[from(ignore)]
+    PrefetchBlockSuccess {
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+        block: ArcBlockWithHash,
+    },
+    #[action_event(level = trace)]
+    #[from(ignore)]
+    PrefetchBlockError {
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+    },
+    #[action_event(level = trace)]
+    #[from(ignore)]
+    PrefetchSnarkedPending {
+        ledger_hash: mina_p2p_messages::v2::LedgerHash,
+        address: Option<crate::ledger::LedgerAddress>,
+        expected_hash: mina_p2p_messages::v2::LedgerHash,
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+    },
+    #[action_event(level = trace)]
+    #[from(ignore)]
+    PrefetchSnarkedSuccess {
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+        response: super::sync::ledger::snarked::PeerLedgerQueryResponse,
+    },
+    #[action_event(level = trace)]
+    #[from(ignore)]
+    PrefetchSnarkedError {
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+    },
+    #[action_event(level = debug)]
+    #[from(ignore)]
+    PrefetchSnarkedAdopt {
+        ledger_hash: mina_p2p_messages::v2::LedgerHash,
+        num_accounts: u64,
+        contents_hash: mina_p2p_messages::v2::LedgerHash,
+        dirty_leaves: Vec<(
+            crate::ledger::LedgerAddress,
+            mina_p2p_messages::v2::LedgerHash,
+        )>,
+    },
 }
 
 impl redux::EnablingCondition<crate::State> for TransitionFrontierAction {
@@ -117,6 +196,64 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierAction {
                         .block_state(error.failed_block().hash())
                         .is_some_and(|s| s.is_apply_error())
             }
+            TransitionFrontierAction::PrefetchPoll => {
+                state.p2p.ready().is_some()
+                    && state.p2p.config().limits.fast_sync()
+                    && matches!(
+                        state.transition_frontier.sync,
+                        TransitionFrontierSyncState::StakingLedgerPending(_)
+                            | TransitionFrontierSyncState::NextEpochLedgerPending(_)
+                            | TransitionFrontierSyncState::RootLedgerPending(_)
+                    )
+            }
+            TransitionFrontierAction::PrefetchStagedPartsPending { .. } => matches!(
+                state.transition_frontier.sync,
+                TransitionFrontierSyncState::StakingLedgerPending(_)
+                    | TransitionFrontierSyncState::NextEpochLedgerPending(_)
+                    | TransitionFrontierSyncState::RootLedgerPending(_)
+            ),
+            TransitionFrontierAction::PrefetchStagedPartsSuccess {
+                peer_id, rpc_id, ..
+            }
+            | TransitionFrontierAction::PrefetchStagedPartsError { peer_id, rpc_id } => state
+                .transition_frontier
+                .prefetch
+                .staged_parts_in_flight
+                .iter()
+                .any(|in_flight| in_flight.peer_id == *peer_id && in_flight.rpc_id == *rpc_id),
+            TransitionFrontierAction::PrefetchBlockPending { .. } => matches!(
+                state.transition_frontier.sync,
+                TransitionFrontierSyncState::StakingLedgerPending(_)
+                    | TransitionFrontierSyncState::NextEpochLedgerPending(_)
+                    | TransitionFrontierSyncState::RootLedgerPending(_)
+            ),
+            TransitionFrontierAction::PrefetchBlockSuccess {
+                peer_id, rpc_id, ..
+            }
+            | TransitionFrontierAction::PrefetchBlockError { peer_id, rpc_id } => state
+                .transition_frontier
+                .prefetch
+                .blocks_in_flight
+                .values()
+                .any(|(p, id, _)| p == peer_id && id == rpc_id),
+            TransitionFrontierAction::PrefetchSnarkedPending { .. } => matches!(
+                state.transition_frontier.sync,
+                TransitionFrontierSyncState::StakingLedgerPending(_)
+                    | TransitionFrontierSyncState::NextEpochLedgerPending(_)
+            ),
+            TransitionFrontierAction::PrefetchSnarkedSuccess {
+                peer_id, rpc_id, ..
+            }
+            | TransitionFrontierAction::PrefetchSnarkedError { peer_id, rpc_id } => state
+                .transition_frontier
+                .prefetch
+                .has_snarked_rpc(*peer_id, *rpc_id),
+            TransitionFrontierAction::PrefetchSnarkedAdopt { ledger_hash, .. } => state
+                .transition_frontier
+                .sync
+                .ledger()
+                .and_then(|l| l.snarked())
+                .is_some_and(|s| s.is_num_accounts_query_next() && s.ledger_hash() == ledger_hash),
         }
     }
 }

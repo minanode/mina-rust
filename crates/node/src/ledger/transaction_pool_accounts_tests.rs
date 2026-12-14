@@ -38,8 +38,9 @@ fn transaction_pool_queued_read_is_cancelled_before_account_lookup() {
         generation: 0,
         current_generation: Arc::new(AtomicU64::new(1)),
     };
+    let sync_state = SyncAccountsSharedState::default();
     assert!(
-        matches!(request.handle(&mut ctx, &caller), LedgerResponse::TransactionPoolAccounts(7, Err(e)) if e == "transaction account read cancelled")
+        matches!(request.handle(&mut ctx, &caller, &sync_state), LedgerResponse::TransactionPoolAccounts(7, Err(e)) if e == "transaction account read cancelled")
     );
 }
 

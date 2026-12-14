@@ -43,8 +43,38 @@ pub enum Host {
 }
 
 impl Host {
+    #[cfg(unix)]
+    fn resolve_ipv4(domain: &str) -> Option<Ipv4Addr> {
+        let c_host = std::ffi::CString::new(domain).ok()?;
+        let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+        hints.ai_family = libc::AF_INET;
+        hints.ai_socktype = libc::SOCK_STREAM;
+        let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+        let rc = unsafe { libc::getaddrinfo(c_host.as_ptr(), std::ptr::null(), &hints, &mut res) };
+        if rc != 0 || res.is_null() {
+            return None;
+        }
+        let mut out = None;
+        let mut cur = res;
+        while !cur.is_null() {
+            let ai = unsafe { &*cur };
+            if ai.ai_family == libc::AF_INET && !ai.ai_addr.is_null() {
+                let sin = unsafe { &*(ai.ai_addr as *const libc::sockaddr_in) };
+                out = Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
+                break;
+            }
+            cur = ai.ai_next;
+        }
+        unsafe { libc::freeaddrinfo(res) };
+        out
+    }
+
     pub fn resolve(self) -> Option<Self> {
         if let Self::Domain(domain) = self {
+            #[cfg(unix)]
+            if let Some(ip) = Self::resolve_ipv4(&domain) {
+                return Some(Self::Ipv4(ip));
+            }
             let ip = format!("{domain}:0")
                 .to_socket_addrs()
                 .ok()

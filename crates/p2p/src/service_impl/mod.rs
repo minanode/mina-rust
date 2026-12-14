@@ -77,7 +77,7 @@ pub mod webrtc {
             }
         }
 
-        fn outgoing_init(&mut self, peer_id: PeerId) {}
+        fn outgoing_init(&mut self, peer_id: PeerId, to_relay: bool) {}
 
         fn incoming_init(&mut self, peer_id: PeerId, offer: webrtc::Offer) {}
 

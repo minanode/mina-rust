@@ -44,6 +44,9 @@ mod no_outcome_sync_tests;
 #[path = "webrtc_pipeline_sync_tests.rs"]
 mod webrtc_pipeline_sync_tests;
 
+#[path = "fast_sync_tests.rs"]
+mod fast_sync_tests;
+
 #[path = "nearest_peer_sync_tests.rs"]
 mod nearest_peer_sync_tests;
 
@@ -55,6 +58,9 @@ mod reconstruct_reject_sync_tests;
 
 #[path = "staged_split_sync_tests.rs"]
 mod staged_split_sync_tests;
+
+#[path = "prefetch_liveness_tests.rs"]
+mod prefetch_liveness_tests;
 
 #[path = "staged_split_reconstruct_sync_tests.rs"]
 mod staged_split_reconstruct_sync_tests;
@@ -205,9 +211,9 @@ fn sync_test_node(best_chain: Vec<AppliedBlock>) -> crate::State {
         ledger: crate::config::LedgerConfig {},
         snark: crate::config::SnarkConfig {
             block_verifier_index: BlockVerifier::make(),
-            block_verifier_srs: get_srs(),
+            block_verifier_srs: get_srs().into(),
             work_verifier_index: TransactionVerifier::make(),
-            work_verifier_srs: get_srs(),
+            work_verifier_srs: get_srs().into(),
         },
         p2p: crate::config::P2pConfig {
             libp2p_port: None,
@@ -1519,6 +1525,7 @@ fn pending_address_sync_state(
         queue: Default::default(),
         unavailable_peers: Default::default(),
         peer_query_errors: Default::default(),
+        confirmed_peers: Default::default(),
         pending_addresses: [(
             address.clone(),
             LedgerAddressQueryPending {
@@ -2005,6 +2012,7 @@ fn a_ledger_query_without_an_outcome_is_retried_once_stale() {
             queue: Default::default(),
             unavailable_peers: Default::default(),
             peer_query_errors: Default::default(),
+            confirmed_peers: Default::default(),
             pending_addresses: [(
                 address.clone(),
                 LedgerAddressQueryPending {
@@ -2266,6 +2274,7 @@ fn ledger_callback_checks_query_kind_and_rpc_id(query_kind: usize) {
                 queue: Default::default(),
                 unavailable_peers: Default::default(),
                 peer_query_errors: Default::default(),
+                confirmed_peers: Default::default(),
                 pending_addresses: [(
                     address.clone(),
                     LedgerAddressQueryPending {

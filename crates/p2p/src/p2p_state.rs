@@ -764,6 +764,7 @@ impl P2pState {
                     score: channels.map_or(P2pSyncPeerScore::Unranked, |c| c.sync_peer_score(now)),
                     room,
                     unanswered: channels.map_or(0, |c| c.unanswered_rpc_count()),
+                    is_libp2p: channels.is_some_and(|c| c.rpc_pipeline.is_libp2p),
                 }
             })
             .collect();

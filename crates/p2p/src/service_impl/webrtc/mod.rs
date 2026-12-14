@@ -132,7 +132,7 @@ impl Weight for Cmd {
         match self {
             Self::PeerAdd { args, .. } => match &args.kind {
                 PeerConnectionKind::Incoming(offer) => offer.sdp.len() + 1024,
-                PeerConnectionKind::Outgoing => 1024,
+                PeerConnectionKind::Outgoing { .. } => 1024,
             },
         }
     }
@@ -244,7 +244,10 @@ pub struct PeerAddArgs {
 }
 
 pub enum PeerConnectionKind {
-    Outgoing,
+    Outgoing {
+        /// The peer takes offers over HTTP, as relays do.
+        to_relay: bool,
+    },
     Incoming(Box<webrtc::Offer>),
 }
 
@@ -353,12 +356,25 @@ async fn sleep(dur: Duration) {
     fut.await
 }
 
-async fn wait_for_ice_gathering_complete(pc: &mut RTCConnection) {
+/// Waits up to 3 seconds for our ICE candidates. A browser that connects to a
+/// relay stops sooner, once it has a candidate that works (`to_relay`): the
+/// relay has a public address. Between two browsers any of the candidates may
+/// be the only one that works, so those wait for all of them.
+async fn wait_for_ice_gathering_complete(pc: &mut RTCConnection, to_relay: bool) {
     let timeout = sleep(Duration::from_secs(3));
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = to_relay;
+    let gathered = async {
+        #[cfg(target_arch = "wasm32")]
+        if to_relay {
+            return pc.wait_for_first_ice_candidate().await;
+        }
+        pc.wait_for_ice_gathering_complete().await
+    };
 
     tokio::select! {
         _ = timeout => {}
-        _ = pc.wait_for_ice_gathering_complete() => {}
+        _ = gathered => {}
     }
 }
 
@@ -379,7 +395,8 @@ async fn peer_start(
         failure,
         closed_sender: _,
     } = args;
-    let is_outgoing = matches!(kind, PeerConnectionKind::Outgoing);
+    let is_outgoing = matches!(kind, PeerConnectionKind::Outgoing { .. });
+    let to_relay = matches!(kind, PeerConnectionKind::Outgoing { to_relay: true });
 
     let config = RTCConfig {
         ice_servers: ice_servers.to_vec().into(),
@@ -399,12 +416,12 @@ async fn peer_start(
 
         let offer = match kind {
             PeerConnectionKind::Incoming(offer) => (*offer).try_into()?,
-            PeerConnectionKind::Outgoing => pc.offer_create().await?,
+            PeerConnectionKind::Outgoing { .. } => pc.offer_create().await?,
         };
 
         if is_outgoing {
             pc.local_desc_set(offer).await?;
-            wait_for_ice_gathering_complete(&mut pc).await;
+            wait_for_ice_gathering_complete(&mut pc, to_relay).await;
         } else {
             pc.remote_desc_set(offer).await?;
         }
@@ -472,7 +489,7 @@ async fn peer_start(
     } else {
         let fut = async {
             pc.local_desc_set(answer).await?;
-            wait_for_ice_gathering_complete(&mut pc).await;
+            wait_for_ice_gathering_complete(&mut pc, false).await;
             Ok(pc.local_sdp().await.unwrap())
         };
         let res = fut.await.map_err(|err: Error| err.to_string());
@@ -1562,7 +1579,7 @@ pub trait P2pServiceWebrtc: redux::Service {
         }
     }
 
-    fn outgoing_init(&mut self, peer_id: PeerId) {
+    fn outgoing_init(&mut self, peer_id: PeerId, to_relay: bool) {
         let failure = Arc::new(Failure::default());
         let (peer_cmd_sender, peer_cmd_receiver) =
             queue::channel(Kind::Command, PEER_COMMANDS, PEER_BYTES, failure.clone());
@@ -1584,7 +1601,7 @@ pub trait P2pServiceWebrtc: redux::Service {
             .tracked_send(Cmd::PeerAdd {
                 args: PeerAddArgs {
                     peer_id,
-                    kind: PeerConnectionKind::Outgoing,
+                    kind: PeerConnectionKind::Outgoing { to_relay },
                     event_sender,
                     cmd_receiver: peer_cmd_receiver,
                     failure: failure.clone(),

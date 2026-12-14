@@ -350,7 +350,10 @@ impl P2pNetworkYamuxState {
                         // when our window size is less than half of the max window size send window update
                         let difference = yamux.receive_window_grant(
                             frame.stream_id,
-                            stream.max_window_size.saturating_mul(2).min(1024 * 1024),
+                            stream
+                                .max_window_size
+                                .saturating_mul(2)
+                                .min(2 * 1024 * 1024),
                         );
                         if stream.window_ours < stream.max_window_size / 2 && difference > 0 {
                             dispatcher.push(P2pNetworkYamuxAction::OutgoingFrame {

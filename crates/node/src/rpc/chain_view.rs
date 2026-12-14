@@ -745,7 +745,24 @@ pub fn blocks_progress(cells: impl IntoIterator<Item = char>) -> RpcBlocksSyncPr
 pub fn sync_progress(state: &State) -> RpcSyncProgress {
     use RpcLedgerSyncStatus::*;
     let sync = &state.transition_frontier.sync;
-    let stage = RpcSyncStage::of(sync);
+    let phase = state.reported_sync_phase();
+    // Before a sync begins, `GenesisInject` or a prior completed sync can
+    // leave `sync` in `Synced` while `reported_sync_phase()` already knows we
+    // are still at genesis or waiting to bootstrap. Avoid reporting all four
+    // ledgers as Done during that window.
+    let stage = match RpcSyncStage::of(sync) {
+        RpcSyncStage::Synced
+            if matches!(phase, SyncPhase::Bootstrap)
+                || (!matches!(phase, SyncPhase::Synced)
+                    && state
+                        .transition_frontier
+                        .best_tip()
+                        .is_none_or(|b| b.is_genesis())) =>
+        {
+            RpcSyncStage::Idle
+        }
+        other => other,
+    };
     // A ledger before the stage is done; the stage's own ledger syncs.
     let status_for = |own: RpcSyncStage| match stage.cmp(&own) {
         std::cmp::Ordering::Less => Waiting,
@@ -804,7 +821,7 @@ pub fn sync_progress(state: &State) -> RpcSyncProgress {
     };
     RpcSyncProgress {
         k: state.config.consensus_constants.k,
-        phase: state.reported_sync_phase(),
+        phase,
         stage,
         root_height: sync.root_block().map(|b| b.height()),
         target_height: sync.best_tip().map(|b| b.height()).or_else(|| match sync {

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **CLI**: `mina node --sync-requests-per-peer N`, or
+  `MINA_SYNC_REQUESTS_PER_PEER`, sets how many ledger requests a syncing node
+  keeps open with each libp2p peer, 1 to 40. The default is 16 for OCaml peers
+  and at most 4 for others. At 1 the node asks each peer for one thing at a time
+  ([#76](https://github.com/minanode/mina-rust/pull/76))
 - **API**: each peer in `/state/peers` and the operator `/status` has
   `agent_version`, the agent version from its libp2p Identify message, cut to
   128 bytes ([#74](https://github.com/minanode/mina-rust/pull/74))
@@ -23,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Web node**: a new browser node syncs in about half the time on a fast
+  connection. It connects sooner, fetches the staged ledger and blocks while the
+  ledgers sync, and checks the last blocks' proofs early
+  ([#77](https://github.com/minanode/mina-rust/pull/77))
+- **Node**: a new node syncs mainnet from the network in about a quarter of the
+  time on a fast connection. It asks each OCaml peer for up to 16 ledger parts
+  at once, fetches the staged ledger and the next blocks early, and hashes
+  ledgers faster. The checks on blocks, ledgers and proofs are the same
+  ([#76](https://github.com/minanode/mina-rust/pull/76))
 - **P2P**: the node sends `mina-rust/<version>` as its libp2p identify agent
   version, in place of `mina`, so a peer can tell which client and release it
   talks to ([#73](https://github.com/minanode/mina-rust/pull/73))

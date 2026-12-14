@@ -13,6 +13,7 @@ impl TransitionFrontierSyncLedgerState {
     pub fn reducer(
         mut state_context: crate::Substate<Self>,
         action: TransitionFrontierSyncLedgerActionWithMetaRef<'_>,
+        adoption: crate::transition_frontier::PrefetchedSyncAdoption,
     ) {
         // A new fetch of the staged ledger parts starts from the peers whose
         // parts were refused, whatever the target was then.
@@ -74,12 +75,108 @@ impl TransitionFrontierSyncLedgerState {
                 else {
                     return;
                 };
-                let s = TransitionFrontierSyncLedgerStagedState::pending_after_refusals(
+                let mut s = TransitionFrontierSyncLedgerStagedState::pending_after_refusals(
                     meta.time(),
                     target.clone().with_staged().unwrap(),
                     &staged_parts_refusals,
                 );
+                let mut ready_dispatch = None;
+                let mut prevalidated_sender = None;
+                let mut prevalidated_invalid = None;
+                if let TransitionFrontierSyncLedgerStagedState::PartsFetchPending {
+                    target: staged_target,
+                    attempts,
+                    ..
+                } = &mut s
+                {
+                    if let Some(ready) = adoption.staged_parts_ready {
+                        let peer_id = ready.peer_id;
+                        let parts = ready.parts;
+                        for (partner_peer, partner_rpc_id, partner_time) in ready.partner_peers {
+                            attempts.insert(
+                                partner_peer,
+                                super::staged::PeerStagedLedgerPartsFetchState::Pending {
+                                    time: partner_time,
+                                    rpc_id: partner_rpc_id,
+                                },
+                            );
+                        }
+                        if let Some((expected_hash, cell)) = ready.prevalidated {
+                            if expected_hash == staged_target.staged.hashes {
+                                match cell.get() {
+                                    Some(Ok(valid)) => {
+                                        attempts.insert(
+                                            peer_id,
+                                            super::staged::PeerStagedLedgerPartsFetchState::Success {
+                                                time: meta.time(),
+                                                parts: super::staged::StagedLedgerAuxAndPendingCoinbasesValidated::Valid(
+                                                    valid.clone(),
+                                                ),
+                                            },
+                                        );
+                                        prevalidated_sender = Some(peer_id);
+                                    }
+                                    Some(Err(reason)) => {
+                                        attempts.insert(
+                                            peer_id,
+                                            super::staged::PeerStagedLedgerPartsFetchState::Success {
+                                                time: meta.time(),
+                                                parts: super::staged::StagedLedgerAuxAndPendingCoinbasesValidated::Invalid(
+                                                    parts.clone(),
+                                                ),
+                                            },
+                                        );
+                                        prevalidated_invalid =
+                                            Some((peer_id, parts.clone(), reason.clone()));
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        if prevalidated_sender.is_none() && prevalidated_invalid.is_none() {
+                            attempts.insert(
+                                peer_id,
+                                super::staged::PeerStagedLedgerPartsFetchState::Pending {
+                                    time: meta.time(),
+                                    rpc_id: 0,
+                                },
+                            );
+                            ready_dispatch = Some((peer_id, parts));
+                        }
+                    } else if !adoption.staged_parts_in_flight.is_empty() {
+                        for in_flight in adoption.staged_parts_in_flight {
+                            attempts.insert(
+                                in_flight.peer_id,
+                                super::staged::PeerStagedLedgerPartsFetchState::Pending {
+                                    time: in_flight.time,
+                                    rpc_id: in_flight.rpc_id,
+                                },
+                            );
+                        }
+                    }
+                }
                 *state = Self::Staged(s);
+                if let Some(sender) = prevalidated_sender {
+                    let dispatcher = state_context.into_dispatcher();
+                    dispatcher
+                        .push(TransitionFrontierSyncLedgerStagedAction::PartsPeerValid { sender });
+                } else if let Some((sender, parts, reason)) = prevalidated_invalid {
+                    let dispatcher = state_context.into_dispatcher();
+                    dispatcher.push(TransitionFrontierSyncLedgerStagedAction::PartsPeerInvalid {
+                        sender,
+                        parts,
+                        reason,
+                    });
+                } else if let Some((peer_id, parts)) = ready_dispatch {
+                    let dispatcher = state_context.into_dispatcher();
+                    dispatcher.push(
+                        TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchSuccess {
+                            peer_id,
+                            rpc_id: 0,
+                            parts,
+                        },
+                    );
+                }
             }
             TransitionFrontierSyncLedgerAction::Staged(action) => match state {
                 Self::Snarked(TransitionFrontierSyncLedgerSnarkedState::Success {

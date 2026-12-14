@@ -31,6 +31,8 @@ pub enum P2pNetworkRpcAction {
     PrunePending {
         peer_id: PeerId,
         stream_id: StreamId,
+        #[serde(default)]
+        id: Option<crate::channels::rpc::P2pRpcId>,
     },
     #[action_event(level = trace)]
     Refusal {
@@ -163,7 +165,7 @@ impl redux::EnablingCondition<P2pState> for P2pNetworkRpcAction {
                 stream_id,
                 message,
             } => true,
-            P2pNetworkRpcAction::PrunePending { peer_id, stream_id } => true,
+            P2pNetworkRpcAction::PrunePending { .. } => true,
             P2pNetworkRpcAction::Refusal { .. } => true,
             P2pNetworkRpcAction::Timeout { .. } => rpc_state.is_timed_out(time),
             P2pNetworkRpcAction::HeartbeatSend {

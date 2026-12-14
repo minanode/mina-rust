@@ -23,6 +23,10 @@ use super::{
     TransitionFrontierSyncLedgerSnarkedActionWithMetaRef, TransitionFrontierSyncLedgerSnarkedState,
 };
 
+/// Upper bound on total pending snarked-ledger address batches across active
+/// network queries, Rayon workers, and the ledger thread mailbox.
+pub(crate) const MAX_PENDING_SNARKED_ADDRESSES: usize = 256;
+
 impl TransitionFrontierSyncLedgerSnarkedState {
     pub fn reducer(
         mut state_context: crate::Substate<Self>,
@@ -43,9 +47,6 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                 dispatcher.push(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
             }
             TransitionFrontierSyncLedgerSnarkedAction::PeersQuery => {
-                let mut retry_addresses: Vec<_> =
-                    state.sync_address_retry_iter(meta.time()).collect();
-                let mut addresses: Vec<_> = state.sync_address_query_iter().collect();
                 let is_num_accounts_pending = matches!(state, Self::NumAccountsPending { .. });
 
                 let all_connected_excluded = {
@@ -82,13 +83,30 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                 }
 
                 let (dispatcher, global_state) = state_context.into_dispatcher_and_state();
+                let snarked_opt = global_state
+                    .transition_frontier
+                    .sync
+                    .ledger()
+                    .and_then(|l| l.snarked());
 
                 // TODO(binier): make sure they have the ledger we want to query.
                 let mut peer_ids = global_state
                     .p2p
                     .ready_peers_iter()
                     .filter(|(_, p)| p.channels.can_send_sync_request())
-                    .map(|(id, p)| (*id, p.channels.sync_request_room()))
+                    .map(|(id, p)| {
+                        let mut room = p.channels.sync_request_room();
+                        if !is_num_accounts_pending
+                            && p.channels.rpc_pipeline.is_libp2p
+                            && p.channels.rpc_pipeline.peer_limit
+                                > crate::p2p::channels::rpc::MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS
+                            && snarked_opt.is_some_and(|s| !s.peer_confirmed(id))
+                        {
+                            let unanswered = p.channels.unanswered_rpc_count();
+                            room = room.min(1usize.saturating_sub(unanswered));
+                        }
+                        (*id, room)
+                    })
                     .collect::<Vec<_>>();
                 peer_ids.shuffle(&mut global_state.pseudo_rng());
                 // Near WebRTC peers first; far ones get what is left, one
@@ -123,9 +141,46 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                     return;
                 }
 
-                // A WebRTC peer takes several queries at once (`P2pRpcPipeline`),
-                // so go round the peers while they have room. libp2p peers
-                // have room for one, as before.
+                let total_room: usize = plan
+                    .first
+                    .iter()
+                    .chain(&plan.then)
+                    .map(|(_, room)| *room)
+                    .sum();
+                if total_room == 0 {
+                    return;
+                }
+                let Some(snarked) = global_state
+                    .transition_frontier
+                    .sync
+                    .ledger()
+                    .and_then(|l| l.snarked())
+                else {
+                    return;
+                };
+                let pending_count = snarked.fetch_pending().map_or(0, |p| p.len());
+                let new_address_budget =
+                    MAX_PENDING_SNARKED_ADDRESSES.saturating_sub(pending_count);
+                let mut retry_addresses: Vec<_> = snarked
+                    .sync_address_retry_iter(meta.time())
+                    .take(total_room)
+                    .collect();
+                let mut addresses =
+                    snarked.sync_address_query_take(total_room.min(new_address_budget));
+                if addresses.is_empty()
+                    && retry_addresses.is_empty()
+                    && global_state.p2p.config().limits.fast_sync()
+                {
+                    retry_addresses = snarked
+                        .sync_address_hedge_iter(meta.time())
+                        .take(total_room)
+                        .collect();
+                }
+                retry_addresses.reverse();
+                addresses.reverse();
+
+                // Both WebRTC and libp2p peers take pipelined ledger queries
+                // (`P2pRpcPipeline`), so go round the peers while they have room.
                 let (mut peer_ids, mut far) = (plan.first, plan.then);
                 loop {
                     let mut sent = false;
@@ -411,6 +466,11 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                         _ => None,
                     })
                     .collect();
+                let confirmed_peers = pending_num_accounts
+                    .attempts
+                    .iter()
+                    .filter_map(|(id, attempt)| attempt.is_success().then_some(*id))
+                    .collect();
                 let Ok(state) = state_context.get_substate_mut() else {
                     return;
                 };
@@ -421,6 +481,7 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                     contents_hash: contents_hash.clone(),
                     unavailable_peers,
                     peer_query_errors,
+                    confirmed_peers,
                 };
 
                 // Dispatch
@@ -435,6 +496,7 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                     contents_hash,
                     unavailable_peers,
                     peer_query_errors,
+                    confirmed_peers,
                     ..
                 } = state
                 else {
@@ -458,6 +520,7 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                     pending_addresses: Default::default(),
                     unavailable_peers: std::mem::take(unavailable_peers),
                     peer_query_errors: std::mem::take(peer_query_errors),
+                    confirmed_peers: std::mem::take(confirmed_peers),
                 };
 
                 // Dispatch
@@ -586,10 +649,12 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                     if let Self::MerkleTreeSyncPending {
                         unavailable_peers,
                         peer_query_errors,
+                        confirmed_peers,
                         ..
                     } = state
                     {
                         peer_query_errors.insert(*peer_id, meta.time());
+                        confirmed_peers.remove(peer_id);
                         if matches!(
                             error,
                             PeerLedgerQueryError::LedgerUnavailable
@@ -665,17 +730,19 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                 address,
                 hashes,
                 previous_hashes,
-                ..
+                sender,
             } => {
                 let Self::MerkleTreeSyncPending {
                     queue,
                     pending_addresses: pending,
                     synced_hashes_count: num_hashes_accepted,
+                    confirmed_peers,
                     ..
                 } = state
                 else {
                     return;
                 };
+                confirmed_peers.insert(*sender);
 
                 // Once hashes are accepted, we can consider this query fulfilled
                 pending.remove(address);
@@ -729,34 +796,55 @@ impl TransitionFrontierSyncLedgerSnarkedState {
                 dispatcher.push(P2pChannelsRpcAction::SyncAnswerRejected { peer_id: *sender });
                 dispatcher.push(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
             }
-            TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsReceived { .. } => {}
+            TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsReceived { sender, .. } => {
+                if let Self::MerkleTreeSyncPending {
+                    confirmed_peers, ..
+                } = state
+                {
+                    confirmed_peers.insert(*sender);
+                }
+            }
             TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsAccepted {
                 address,
                 count,
-                ..
+                sender,
             } => {
                 let Self::MerkleTreeSyncPending {
+                    queue,
                     pending_addresses: pending,
                     synced_accounts_count,
+                    confirmed_peers,
                     ..
                 } = state
                 else {
                     return;
                 };
+                confirmed_peers.insert(*sender);
 
                 *synced_accounts_count =
                     synced_accounts_count.checked_add(*count).expect("overflow");
+                let pending_before = pending.len();
                 pending.remove(address);
+                let queue_len = queue.len();
+                let pending_empty = pending.is_empty();
 
-                // Dispatch
+                // Dispatch: ChildAccountsReceived already refilled the peer's
+                // freed RPC slot while below the backpressure cap, so avoid a
+                // duplicate PeersQuery unless completions just freed cap room
+                // or the queue is drained.
                 let (dispatcher, global_state) = state_context.into_dispatcher_and_state();
-                if !dispatcher.push_if_enabled(
-                    TransitionFrontierSyncLedgerSnarkedAction::PeersQuery,
-                    global_state,
-                    meta.time(),
-                ) {
+                if queue_len == 0 && pending_empty {
                     dispatcher
                         .push(TransitionFrontierSyncLedgerSnarkedAction::MerkleTreeSyncSuccess);
+                } else if queue_len == 0 {
+                    dispatcher.push(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchPoll);
+                } else if pending_before >= MAX_PENDING_SNARKED_ADDRESSES.saturating_sub(16) {
+                    dispatcher.push(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
+                } else if queue_len <= 64 && queue_len % 16 == 0 {
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchPoll);
+                } else {
+                    let _ = global_state;
                 }
             }
             TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsRejected {

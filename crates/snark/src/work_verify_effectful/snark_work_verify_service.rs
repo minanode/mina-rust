@@ -1,8 +1,6 @@
-use std::sync::Arc;
-
 use mina_core::snark::Snark;
 
-use crate::{TransactionVerifier, VerifierSRS};
+use crate::{LazyVerifierSRS, TransactionVerifier};
 
 use super::SnarkWorkVerifyId;
 
@@ -11,7 +9,7 @@ pub trait SnarkWorkVerifyService: redux::Service {
         &mut self,
         req_id: SnarkWorkVerifyId,
         verifier_index: TransactionVerifier,
-        verifier_srs: Arc<VerifierSRS>,
+        verifier_srs: LazyVerifierSRS,
         work: Vec<Snark>,
     );
 }

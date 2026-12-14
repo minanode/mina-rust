@@ -21,7 +21,7 @@ use crate::{
         pending_coinbase,
         scan_state::transaction_snark::{Statement, TransactionWithWitness},
         transaction_logic::{
-            apply_transaction_first_pass, apply_transaction_second_pass,
+            apply_transaction_first_pass_without_hash, apply_transaction_second_pass,
             local_state::LocalStateEnv,
             protocol_state::GlobalState,
             transaction_partially_applied::{
@@ -1030,9 +1030,10 @@ fn create_expected_statement<F>(
 where
     F: Fn(Fp) -> MinaStateProtocolStateValueStableV2,
 {
-    // TODO: Don't clone here
-    let source_first_pass_merkle_root = first_pass_ledger_witness.clone().merkle_root();
-    let source_second_pass_merkle_root = second_pass_ledger_witness.clone().merkle_root();
+    let mut first_pass_ledger_witness = first_pass_ledger_witness.copy_content();
+    let source_first_pass_merkle_root = first_pass_ledger_witness.merkle_root();
+    let mut second_pass_ledger_witness = second_pass_ledger_witness.copy_content();
+    let source_second_pass_merkle_root = second_pass_ledger_witness.merkle_root();
 
     let transaction = &transaction_with_status.data;
 
@@ -1049,8 +1050,7 @@ where
     let fee_excess_with_err = transaction.fee_excess();
 
     let (target_first_pass_merkle_root, target_second_pass_merkle_root, supply_increase) = {
-        let mut first_pass_ledger_witness = first_pass_ledger_witness.copy_content();
-        let partially_applied_transaction = apply_transaction_first_pass(
+        let partially_applied_transaction = apply_transaction_first_pass_without_hash(
             constraint_constants,
             *block_global_slot,
             &state_view,
@@ -1058,7 +1058,6 @@ where
             transaction,
         )?;
 
-        let mut second_pass_ledger_witness = second_pass_ledger_witness.copy_content();
         let applied_transaction = apply_transaction_second_pass(
             constraint_constants,
             &mut second_pass_ledger_witness,
@@ -1139,7 +1138,7 @@ impl ScanState {
         verifier: &Verifier,
     ) -> Result<Statement<()>, String>
     where
-        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2,
+        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2 + Sync,
     {
         self.scan_statement_impl(constraint_constants, statement_check, verifier)
             .map_err(|error| match error {
@@ -1156,8 +1155,55 @@ impl ScanState {
         verifier: &Verifier,
     ) -> Result<Statement<()>, ScanStatementError>
     where
-        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2,
+        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2 + Sync,
     {
+        // Under `StatementCheck::Full`, each unproven base job's expected
+        // statement depends only on its own sparse ledger witnesses and
+        // protocol state, so verify them in parallel before folding.
+        if let StatementCheck::Full(ref get_state) = statement_check {
+            use rayon::prelude::*;
+
+            let base_jobs = self.scan_state.fold_chronological_until_err(
+                Vec::<Arc<TransactionWithWitness>>::new(),
+                |acc, _| Ok(acc),
+                |mut acc, base::Base { weight: _, job }| {
+                    if let base::Job::Full(base::Record {
+                        state,
+                        job: transaction,
+                        ..
+                    }) = job
+                    {
+                        if !matches!(state, JobStatus::Done) {
+                            acc.push(Arc::clone(transaction));
+                        }
+                    }
+                    Ok(acc)
+                },
+                |acc| acc,
+            )?;
+            let verify_base = |transaction: Arc<TransactionWithWitness>| {
+                let expected_statement = create_expected_statement(
+                    constraint_constants,
+                    get_state,
+                    transaction.statement.connecting_ledger_left,
+                    transaction.as_ref(),
+                )?;
+                if transaction.statement == expected_statement {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Bad base statement expected: {:#?} got: {:#?}",
+                        transaction.statement, expected_statement
+                    ))
+                }
+            };
+            if base_jobs.len() >= 2 && mina_core::thread::is_rayon_pool_ready() {
+                base_jobs.into_par_iter().try_for_each(verify_base)?;
+            } else {
+                base_jobs.into_iter().try_for_each(verify_base)?;
+            }
+        }
+
         struct Acc(Option<(Statement<()>, Vec<Arc<LedgerProof>>)>);
 
         let merge_acc = |mut proofs: Vec<Arc<LedgerProof>>,
@@ -1229,29 +1275,12 @@ impl ScanState {
         };
 
         let check_base = |(acc_statement, acc_pc), transaction: &TransactionWithWitness| {
-            use StatementCheck::{Full, Partial};
+            // `StatementCheck::Full` verified every unproven base job's
+            // expected statement in parallel above.
+            let acc_stmt = merge_acc(Vec::new(), acc_statement, &transaction.statement)?;
+            let acc_pc = merge_pc(acc_pc, &transaction.statement)?;
 
-            let expected_statement = match &statement_check {
-                Full(get_state) => create_expected_statement(
-                    constraint_constants,
-                    get_state,
-                    transaction.statement.connecting_ledger_left,
-                    transaction,
-                )?,
-                Partial => transaction.statement.clone(),
-            };
-
-            if transaction.statement == expected_statement {
-                let acc_stmt = merge_acc(Vec::new(), acc_statement, &transaction.statement)?;
-                let acc_pc = merge_pc(acc_pc, &transaction.statement)?;
-
-                Ok((acc_stmt, acc_pc))
-            } else {
-                Err(format!(
-                    "Bad base statement expected: {:#?} got: {:#?}",
-                    transaction.statement, expected_statement
-                ))
-            }
+            Ok((acc_stmt, acc_pc))
         };
 
         let fold_step_d = |(acc_statement, acc_pc): (Acc, Option<Statement<()>>),
@@ -1310,7 +1339,7 @@ impl ScanState {
         registers_end: Registers,
     ) -> Result<(), String>
     where
-        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2,
+        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2 + Sync,
     {
         let clarify_error = |cond: bool, error: &str| {
             if cond {
@@ -1646,7 +1675,8 @@ impl ScanState {
         type Acc<L> = Vec<(TransactionStatus, TransactionPartiallyApplied<L>)>;
 
         let apply_txns_first_pass = |mut acc: Acc<L>,
-                                     txns: Vec<Arc<TransactionWithWitness>>|
+                                     txns: Vec<Arc<TransactionWithWitness>>,
+                                     compute_merkle_root: bool|
          -> Result<(Pass, Acc<L>), String> {
             let mut ledger = ledger.clone();
 
@@ -1667,7 +1697,12 @@ impl ScanState {
                 acc.push((expected_status, partially_applied_txn));
             }
 
-            Ok((Pass::FirstPassLedgerHash(ledger.merkle_root()), acc))
+            let hash = if compute_merkle_root {
+                ledger.merkle_root()
+            } else {
+                Fp::from(0u64)
+            };
+            Ok((Pass::FirstPassLedgerHash(hash), acc))
         };
 
         fn apply_txns_second_pass<L, ApplySecond>(
@@ -1847,6 +1882,7 @@ impl ScanState {
             apply_txns_first_pass: &'a impl Fn(
                 Acc<L>,
                 Vec<Arc<TransactionWithWitness>>,
+                bool,
             ) -> Result<(Pass, Acc<L>), String>,
             apply_txns_second_pass: &'a impl Fn(Acc<L>) -> Result<(), String>,
         ) -> Result<Pass, String>
@@ -1891,8 +1927,11 @@ impl ScanState {
                     // Last block; don't apply second pass.
                     // This is for snarked ledgers which are first pass ledgers
 
-                    let (res_first_pass_ledger_hash, _) =
-                        apply_txns_first_pass(Vec::with_capacity(256), txns_per_block.first_pass)?;
+                    let (res_first_pass_ledger_hash, _) = apply_txns_first_pass(
+                        Vec::with_capacity(256),
+                        txns_per_block.first_pass,
+                        true,
+                    )?;
 
                     first_pass_ledger_hash = res_first_pass_ledger_hash;
 
@@ -1907,9 +1946,14 @@ impl ScanState {
                 let current_incomplete_is_empty = txns_per_block.current_incomplete.is_empty();
 
                 // Apply first pass of a blocks transactions either new or
-                // continued from previous tree
-                let (res_first_pass_ledger_hash, partially_applied_txns) =
-                    apply_txns_first_pass(Vec::with_capacity(256), txns_per_block.first_pass)?;
+                // continued from previous tree. Only the final block's
+                // first-pass ledger hash is returned; intermediate roots are
+                // overwritten on the next iteration.
+                let (res_first_pass_ledger_hash, partially_applied_txns) = apply_txns_first_pass(
+                    Vec::with_capacity(256),
+                    txns_per_block.first_pass,
+                    is_last,
+                )?;
 
                 first_pass_ledger_hash = res_first_pass_ledger_hash;
 
@@ -1960,8 +2004,13 @@ impl ScanState {
         };
 
         // Assuming this function is called on snarked ledger and snarked
-        // ledger is the first pass ledger
-        let first_pass_ledger_hash = Pass::FirstPassLedgerHash(ledger_mut.merkle_root());
+        // ledger is the first pass ledger. Only compute the root upfront when
+        // there are no blocks in `ordered_txns` to overwrite it.
+        let first_pass_ledger_hash = if ordered_txns.is_empty() {
+            Pass::FirstPassLedgerHash(ledger_mut.merkle_root())
+        } else {
+            Pass::FirstPassLedgerHash(Fp::from(0u64))
+        };
 
         apply_txns(
             previous_incomplete,
@@ -2347,6 +2396,8 @@ impl ScanState {
         transactions: Vec<Arc<TransactionWithWitness>>,
         work: Vec<transaction_snark::work::Unchecked>,
     ) -> Result<Option<LedgerProof>, String> {
+        use rayon::prelude::*;
+
         // Mesa puts each proof of the completed work into the tree as it is.
         //
         // OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/transaction_snark_scan_state/transaction_snark_scan_state.ml#L1406-L1417>
@@ -2358,19 +2409,40 @@ impl ScanState {
         // Hash while decoded, then release the shared proof for all holders.
         // A re-applied block may already hold cached proofs: fail before
         // changing the tree if their bytes can no longer be read.
-        for proof in &work_list {
-            proof
-                .1
-                .try_init(|| try_job_hash(proof.as_ref()))
-                .map_err(|e| e.to_string())?;
-            proof.0.proof.cache().map_err(|e| e.to_string())?;
+        if work_list.len() >= 2 && mina_core::thread::is_rayon_pool_ready() {
+            work_list.par_iter().try_for_each(|proof| {
+                proof
+                    .1
+                    .try_init(|| try_job_hash(proof.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                proof.0.proof.cache().map_err(|e| e.to_string())
+            })?;
+        } else {
+            for proof in &work_list {
+                proof
+                    .1
+                    .try_init(|| try_job_hash(proof.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                proof.0.proof.cache().map_err(|e| e.to_string())?;
+            }
         }
-        for transaction in &transactions {
-            transaction
-                .hash_cache
-                .try_init(|| try_job_hash(transaction.as_ref()))
-                .map_err(|e| e.to_string())?;
-            cache_transaction_proofs(transaction);
+        if transactions.len() >= 2 && mina_core::thread::is_rayon_pool_ready() {
+            transactions.par_iter().try_for_each(|transaction| {
+                transaction
+                    .hash_cache
+                    .try_init(|| try_job_hash(transaction.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                cache_transaction_proofs(transaction);
+                Ok::<(), String>(())
+            })?;
+        } else {
+            for transaction in &transactions {
+                transaction
+                    .hash_cache
+                    .try_init(|| try_job_hash(transaction.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                cache_transaction_proofs(transaction);
+            }
         }
 
         // get incomplete transactions from previous proof which will be completed in

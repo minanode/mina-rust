@@ -303,8 +303,54 @@ impl Mask {
         self.with(|this| this.get_cached_hash(addr))
     }
 
+    pub fn get_cached_hash_or_parent(&self, addr: &Address) -> Option<Fp> {
+        self.with(|this| this.get_cached_hash_or_parent(addr))
+    }
+
+    pub fn fill_cached_hashes_or_parent(&self, addrs: &[Address], out: &mut [Option<Fp>]) {
+        self.with(|this| this.fill_cached_hashes_or_parent(addrs, out))
+    }
+
+    pub fn diff_subtree_accounts(
+        &self,
+        first: u64,
+        capacity: u64,
+        accounts: &[Account],
+    ) -> (bool, Vec<bool>, Vec<Option<Fp>>) {
+        self.with(|this| this.diff_subtree_accounts(first, capacity, accounts))
+    }
+
+    pub fn set_subtree_accounts_and_hashes(
+        &mut self,
+        parent: Address,
+        accounts: &[Box<Account>],
+        leaf_hashes: &[(Fp, bool)],
+        inner_hashes: &[(Address, Fp)],
+    ) -> Result<(), ()> {
+        self.with(|this| {
+            this.set_subtree_accounts_and_hashes(parent, accounts, leaf_hashes, inner_hashes)
+        })
+    }
+
+    pub fn apply_subtree_delta(
+        &mut self,
+        first: u64,
+        accounts: Vec<Account>,
+        unchanged: &[bool],
+        leaf_hashes: &[(Fp, bool)],
+        inner_hashes: &[(Address, Fp)],
+    ) {
+        self.with(|this| {
+            this.apply_subtree_delta(first, accounts, unchanged, leaf_hashes, inner_hashes)
+        })
+    }
+
     pub fn set_cached_hash_unchecked(&mut self, addr: &Address, hash: Fp) {
         self.with(|this| this.set_cached_hash_unchecked(addr, hash))
+    }
+
+    pub fn set_or_replace_cached_hash_unchecked(&mut self, addr: &Address, hash: Fp) {
+        self.with(|this| this.set_or_replace_cached_hash_unchecked(addr, hash))
     }
 
     pub(super) fn set_impl(&mut self, addr: Address, account: Box<Account>, ignore: Option<Uuid>) {

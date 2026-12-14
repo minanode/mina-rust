@@ -387,6 +387,77 @@ fn sync_progress_when_synced() {
 }
 
 #[test]
+fn sync_progress_at_genesis_before_bootstrap_waits_for_ledgers() {
+    let mut state = fresh_state();
+    let mut genesis = (*block().block).clone();
+    genesis
+        .header
+        .protocol_state
+        .body
+        .consensus_state
+        .blockchain_length = 1u32.into();
+    let genesis = BlockWithHash::try_new(Arc::new(genesis)).unwrap();
+    assert!(genesis.is_genesis());
+    state.transition_frontier.best_chain = vec![AppliedBlock {
+        block: genesis,
+        just_emitted_a_proof: true,
+    }];
+    state.transition_frontier.sync = TransitionFrontierSyncState::Synced {
+        time: crate::transaction_pool::submission_tests::now(),
+    };
+
+    // Connecting at genesis: all four ledgers wait rather than flashing Done.
+    let answer = progress(&mut state);
+    assert_eq!(answer.stage, RpcSyncStage::Idle);
+    for ledger in [
+        &answer.staking_epoch_ledger,
+        &answer.next_epoch_ledger,
+        &answer.root_snarked_ledger,
+        &answer.root_staged_ledger,
+    ] {
+        assert_eq!(ledger.status, RpcLedgerSyncStatus::Waiting);
+    }
+
+    // Bootstrap at genesis (e.g. while verifying the first peer's tip or
+    // recovering ledgers): still Idle / Waiting.
+    state.transition_frontier.ledger_recovery = Some(crate::transition_frontier::LedgerRecovery {
+        block_hash: block().hash().clone(),
+        error: "test".to_owned(),
+        attempts: 1,
+        time: crate::transaction_pool::submission_tests::now(),
+        recovered_at: None,
+    });
+    let answer = progress(&mut state);
+    assert_eq!(
+        answer.phase,
+        crate::transition_frontier::sync::SyncPhase::Bootstrap
+    );
+    assert_eq!(answer.stage, RpcSyncStage::Idle);
+    assert_eq!(
+        answer.staking_epoch_ledger.status,
+        RpcLedgerSyncStatus::Waiting
+    );
+    assert_eq!(
+        answer.root_staged_ledger.status,
+        RpcLedgerSyncStatus::Waiting
+    );
+
+    // Non-genesis restored tip in Connecting/Listening keeps Synced / Done.
+    let mut restored = synced_with_root();
+    let answer = progress(&mut restored);
+    assert_eq!(
+        answer.phase,
+        crate::transition_frontier::sync::SyncPhase::Connecting
+    );
+    assert_eq!(answer.stage, RpcSyncStage::Synced);
+    assert_eq!(
+        answer.staking_epoch_ledger.status,
+        RpcLedgerSyncStatus::Done
+    );
+    assert_eq!(answer.root_staged_ledger.status, RpcLedgerSyncStatus::Done);
+}
+
+#[test]
 fn sync_progress_counts_the_blocks_in_flight() {
     let mut state = synced_with_root();
     let root = root_block();

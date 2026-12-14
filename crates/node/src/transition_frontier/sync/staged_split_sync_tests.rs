@@ -866,3 +866,213 @@ fn a_bad_union_after_the_root_moved_retries_one_stream_after_the_delay() {
     assert!(!asked[0].contains("FromLast"), "{asked:?}");
     assert!(!StagedAction::PartsPeerFetchInit.is_enabled(&state, at_ms(7_500)));
 }
+
+/// Adopting a combined STAGED-SPLIT prefetch preserves its partner relay so a
+/// subsequent validation failure switches to single-stream retry without
+/// penalizing either relay via `SyncAnswerRejected`.
+#[test]
+fn prefetched_staged_split_failure_retries_single_stream_without_penalty() {
+    use crate::transition_frontier::{
+        sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedState, PrefetchedStagedPartsReady,
+    };
+
+    let (mut state, root) = initialized_node();
+    add_peer(&mut state, near(), false, &root, Some(stats(150)));
+    add_peer(&mut state, other(), false, &root, Some(stats(170)));
+    let p2p = state.p2p.ready_mut().unwrap();
+    for peer in [near(), other()] {
+        p2p.get_ready_peer_mut(&peer)
+            .unwrap()
+            .channels
+            .staged_ledger_from_last = true;
+    }
+
+    let target = SyncLedgerTarget::root(&root);
+    state.transition_frontier.sync =
+        TransitionFrontierSyncState::RootLedgerPending(TransitionFrontierSyncLedgerPending {
+            time: Timestamp::ZERO,
+            best_tip: root.clone(),
+            root_block: root.clone(),
+            blocks_inbetween: vec![],
+            root_block_updates: vec![],
+            ledger: TransitionFrontierSyncLedgerSnarkedState::Success {
+                time: Timestamp::ZERO,
+                target,
+            }
+            .into(),
+        });
+    state.transition_frontier.prefetch.staged_parts_ready = Some(PrefetchedStagedPartsReady {
+        block_hash: root.hash().clone(),
+        peer_id: near(),
+        parts: Arc::new(staged_ledger(4)),
+        partner_peers: vec![(other(), 7, at_ms(500))],
+        prevalidated: None,
+    });
+
+    let ran = run(&mut state, StagedAction::PartsFetchPending, at_ms(1_000));
+    assert!(
+        ran.iter().any(|a| a.contains("PartsPeerInvalid")),
+        "expected invalid hash check on adopted dummy parts: {ran:#?}"
+    );
+    assert!(
+        !ran.iter().any(|a| a.contains("SyncAnswerRejected")),
+        "combined STAGED-SPLIT prefetch must not blame an honest relay: {ran:#?}"
+    );
+    let staged = state
+        .transition_frontier
+        .sync
+        .ledger()
+        .and_then(|l| l.staged())
+        .unwrap();
+    assert!(
+        matches!(
+            staged,
+            TransitionFrontierSyncLedgerStagedState::PartsFetchPending {
+                single_stream: true,
+                ..
+            }
+        ),
+        "expected single_stream fallback after adopted union failure: {staged:?}"
+    );
+}
+
+/// When the sync root moves while a streaming staged-parts prefetch is still
+/// active, `PrefetchPoll` prunes it and dispatches `RequestCancel` to the peer.
+#[test]
+fn prefetch_poll_cancels_stale_streaming_staged_parts_on_root_change() {
+    use crate::transition_frontier::{PrefetchedStagedInFlight, TransitionFrontierAction};
+
+    let mut state = staged_node(2, true);
+    let old_root = state.transition_frontier.sync.root_block().unwrap().clone();
+    let old_root_hash = old_root.hash().clone();
+    // Put an active streaming RPC on `near()` for the old root.
+    let rpc_id = 0;
+    run(
+        &mut state,
+        P2pChannelsStreamingRpcAction::RequestSend {
+            peer_id: near(),
+            id: rpc_id,
+            request: Box::new(P2pStreamingRpcRequest::StagedLedgerParts(
+                old_root_hash.clone(),
+            )),
+            on_init: None,
+        },
+        at_ms(100),
+    );
+    assert_eq!(local_rpc(&state, &near()), Some(rpc_id));
+    state
+        .transition_frontier
+        .prefetch
+        .staged_parts_in_flight
+        .push(PrefetchedStagedInFlight {
+            block_hash: old_root_hash,
+            peer_id: near(),
+            rpc_id,
+            time: at_ms(100),
+            is_streaming: true,
+        });
+
+    let next_root = block(&template_block(), 101, Some(&old_root), 7);
+    let TransitionFrontierSyncState::RootLedgerPending(pending) =
+        &mut state.transition_frontier.sync
+    else {
+        panic!("not syncing the root ledger");
+    };
+    pending.root_block = next_root;
+    let ran = run(
+        &mut state,
+        TransitionFrontierAction::PrefetchPoll,
+        at_ms(2_500),
+    );
+    assert!(
+        state
+            .transition_frontier
+            .prefetch
+            .staged_parts_in_flight
+            .is_empty(),
+        "stale streaming prefetch should be pruned"
+    );
+    assert_cancelled(&ran, near(), rpc_id);
+}
+
+/// If a relay carrying a speculative staged-parts stream disconnects after the
+/// last `PrefetchPoll` and before `PartsFetchPending`, adoption must drop the
+/// dead entry instead of inserting a zombie `Pending` attempt that blocks a
+/// replacement relay until the 5-minute stale timeout.
+#[test]
+fn disconnected_staged_prefetch_is_not_adopted_on_parts_fetch_pending() {
+    use crate::transition_frontier::{
+        sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedState, PrefetchedStagedInFlight,
+    };
+
+    let (mut state, root) = initialized_node();
+    add_peer(&mut state, near(), false, &root, Some(stats(150)));
+    add_peer(&mut state, other(), false, &root, Some(stats(170)));
+    let p2p = state.p2p.ready_mut().unwrap();
+    p2p.config.limits = p2p
+        .config
+        .limits
+        .clone()
+        .with_staged_ledger_streams(crate::p2p::Limit::Some(1));
+    for peer in [near(), other()] {
+        p2p.get_ready_peer_mut(&peer)
+            .unwrap()
+            .channels
+            .staged_ledger_from_last = true;
+    }
+
+    let target = SyncLedgerTarget::root(&root);
+    state.transition_frontier.sync =
+        TransitionFrontierSyncState::RootLedgerPending(TransitionFrontierSyncLedgerPending {
+            time: Timestamp::ZERO,
+            best_tip: root.clone(),
+            root_block: root.clone(),
+            blocks_inbetween: vec![],
+            root_block_updates: vec![],
+            ledger: TransitionFrontierSyncLedgerSnarkedState::Success {
+                time: Timestamp::ZERO,
+                target,
+            }
+            .into(),
+        });
+
+    // Record an in-flight streaming prefetch on `near()`, then disconnect `near()`
+    // before `PartsFetchPending` adopts it.
+    state
+        .transition_frontier
+        .prefetch
+        .staged_parts_in_flight
+        .push(PrefetchedStagedInFlight {
+            block_hash: root.hash().clone(),
+            peer_id: near(),
+            rpc_id: 9,
+            time: at_ms(500),
+            is_streaming: true,
+        });
+    state.p2p.ready_mut().unwrap().peers.remove(&near());
+
+    run(&mut state, StagedAction::PartsFetchPending, at_ms(1_000));
+    assert!(
+        state
+            .transition_frontier
+            .prefetch
+            .staged_parts_in_flight
+            .is_empty(),
+        "stale prefetch entry should be cleared at adoption"
+    );
+    let staged = state
+        .transition_frontier
+        .sync
+        .ledger()
+        .and_then(|l| l.staged())
+        .unwrap();
+    assert!(
+        staged.fetch_attempts().unwrap().is_empty(),
+        "disconnected peer must not be adopted as a pending attempt: {staged:?}"
+    );
+
+    // The remaining healthy relay takes the single stream immediately.
+    let ran = run(&mut state, StagedAction::PartsPeerFetchInit, at_ms(1_001));
+    assert_eq!(requests(&ran).len(), 1, "{ran:#?}");
+    assert!(local_rpc(&state, &other()).is_some());
+}

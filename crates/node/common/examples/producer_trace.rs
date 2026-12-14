@@ -158,9 +158,9 @@ mod trace {
                 ledger: LedgerConfig {},
                 snark: SnarkConfig {
                     block_verifier_index: BlockVerifier::make(),
-                    block_verifier_srs: get_srs(),
+                    block_verifier_srs: get_srs().into(),
                     work_verifier_index: TransactionVerifier::make(),
-                    work_verifier_srs: get_srs(),
+                    work_verifier_srs: get_srs().into(),
                 },
                 p2p: P2pConfig {
                     libp2p_port: None,

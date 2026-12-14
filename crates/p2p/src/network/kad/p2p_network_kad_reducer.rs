@@ -150,6 +150,7 @@ impl super::P2pNetworkKadState {
                 let mut bootstrap_state =
                     P2pNetworkKadBootstrapState::new(key).map_err(|k| k.to_string())?;
                 bootstrap_state.started_at = Some(meta.time());
+                state.first_lookup_at.get_or_insert(meta.time());
                 state.status = P2pNetworkKadStatus::Bootstrapping(bootstrap_state);
 
                 if state

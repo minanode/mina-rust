@@ -421,8 +421,35 @@ async fn setup_node(
         };
 
     genesis_config.prepare_web_startup()?;
-    let block_verifier_index = BlockVerifier::make().await;
-    let work_verifier_index = TransactionVerifier::make().await;
+
+    let mut all_raw_peers = seed_nodes_addresses.unwrap_or_default();
+    let fetch_seed_peers = async move {
+        let mut fetched = Vec::new();
+        if let Some(seed_nodes_urls) = seed_nodes_urls {
+            for seed_nodes_url in seed_nodes_urls {
+                let peers = ::mina_node::core::http::get_bytes(&seed_nodes_url).await;
+                match peers {
+                    Ok(s) => {
+                        log::info!("Successfully fetched peers from {seed_nodes_url}");
+                        fetched.extend(String::from_utf8_lossy(&s).split('\n').map(String::from));
+                    }
+                    Err(e) => {
+                        log::error!("Failed to fetch peers from {seed_nodes_url}: {e}");
+                    }
+                }
+            }
+        }
+        fetched
+    };
+
+    // Fetch/deserialize both verifier indexes and the seed peer list
+    // concurrently while the Rayon pool builds the SRS in the background.
+    let (block_verifier_index, work_verifier_index, fetched_peers) = futures::join!(
+        BlockVerifier::make(),
+        TransactionVerifier::make(),
+        fetch_seed_peers,
+    );
+    all_raw_peers.extend(fetched_peers);
 
     let mut node_builder: NodeBuilder = NodeBuilder::new(None, genesis_config);
     node_builder
@@ -433,24 +460,6 @@ async fn setup_node(
         node_builder.p2p_peer_discovery();
     } else if options.sharing {
         node_builder.p2p_sharing();
-    }
-
-    // TODO(binier): refactor
-    let mut all_raw_peers = seed_nodes_addresses.unwrap_or_default();
-
-    if let Some(seed_nodes_urls) = seed_nodes_urls {
-        for seed_nodes_url in seed_nodes_urls {
-            let peers = ::mina_node::core::http::get_bytes(&seed_nodes_url).await;
-            match peers {
-                Ok(s) => {
-                    log::info!("Successfully fetched peers from {seed_nodes_url}");
-                    all_raw_peers.extend(String::from_utf8_lossy(&s).split("\n").map(String::from));
-                }
-                Err(e) => {
-                    log::error!("Failed to fetch peers from {seed_nodes_url}: {e}");
-                }
-            }
-        }
     }
 
     node_builder.initial_peers(

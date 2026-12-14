@@ -163,6 +163,16 @@ impl crate::State {
                     rpc_id,
                     error: PeerBlockFetchError::Timeout,
                 });
+                dispatcher.push(crate::TransitionFrontierAction::PrefetchStagedPartsError {
+                    peer_id,
+                    rpc_id,
+                });
+                dispatcher
+                    .push(crate::TransitionFrontierAction::PrefetchBlockError { peer_id, rpc_id });
+                dispatcher.push(crate::TransitionFrontierAction::PrefetchSnarkedError {
+                    peer_id,
+                    rpc_id,
+                });
             }
             P2pCallbacksAction::P2pChannelsRpcResponseReceived {
                 peer_id,
@@ -197,7 +207,9 @@ impl crate::State {
                 if is_best_tip_answer {
                     dispatcher.push(TransitionFrontierCandidateAction::ChainProofPeersQuery);
                 }
-                dispatcher.push(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
+                if !matches!(response.as_deref(), Some(P2pRpcResponse::LedgerQuery(_))) {
+                    dispatcher.push(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
+                }
                 dispatcher.push(TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchInit);
                 dispatcher.push(TransitionFrontierSyncAction::BlocksPeersQuery);
             }
@@ -217,6 +229,7 @@ impl crate::State {
             }
             P2pCallbacksAction::P2pChannelsStreamingRpcReady => {
                 dispatcher.push(TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchInit);
+                dispatcher.push(crate::TransitionFrontierAction::PrefetchPoll);
             }
             P2pCallbacksAction::P2pChannelsStreamingRpcTimeout { peer_id, id } => {
                 let peer_id = *peer_id;
@@ -230,13 +243,24 @@ impl crate::State {
                     bug_condition!("peer: {:?} pending_local_rpc_kind() returned None", peer_id);
                     return;
                 };
-                dispatcher.push(
-                    TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchError {
+                if state
+                    .transition_frontier
+                    .prefetch
+                    .has_staged_rpc(peer_id, rpc_id, true)
+                {
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchStagedPartsError {
                         peer_id,
                         rpc_id,
-                        error: PeerStagedLedgerPartsFetchError::Timeout,
-                    },
-                );
+                    });
+                } else {
+                    dispatcher.push(
+                        TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchError {
+                            peer_id,
+                            rpc_id,
+                            error: PeerStagedLedgerPartsFetchError::Timeout,
+                        },
+                    );
+                }
                 dispatcher.push(P2pDisconnectionAction::Init {
                     peer_id,
                     reason: P2pDisconnectionReason::TransitionFrontierStreamingRpcTimeout(rpc_kind),
@@ -249,6 +273,34 @@ impl crate::State {
             } => {
                 let peer_id = *peer_id;
                 let rpc_id = *id;
+
+                if state
+                    .transition_frontier
+                    .prefetch
+                    .has_staged_rpc(peer_id, rpc_id, true)
+                {
+                    match response {
+                        None => {
+                            dispatcher.push(
+                                crate::TransitionFrontierAction::PrefetchStagedPartsError {
+                                    peer_id,
+                                    rpc_id,
+                                },
+                            );
+                        }
+                        Some(P2pStreamingRpcResponseFull::StagedLedgerParts(parts)) => {
+                            dispatcher.push(
+                                crate::TransitionFrontierAction::PrefetchStagedPartsSuccess {
+                                    peer_id,
+                                    rpc_id,
+                                    parts: parts.clone(),
+                                },
+                            );
+                        }
+                    }
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchPoll);
+                    return;
+                }
 
                 match response {
                     None => {
@@ -748,6 +800,18 @@ impl crate::State {
                     rpc_id: id,
                     error: PeerBlockFetchError::DataUnavailable,
                 });
+                dispatcher.push(crate::TransitionFrontierAction::PrefetchStagedPartsError {
+                    peer_id,
+                    rpc_id: id,
+                });
+                dispatcher.push(crate::TransitionFrontierAction::PrefetchBlockError {
+                    peer_id,
+                    rpc_id: id,
+                });
+                dispatcher.push(crate::TransitionFrontierAction::PrefetchSnarkedError {
+                    peer_id,
+                    rpc_id: id,
+                });
             }
             Some(P2pRpcResponse::BestTipWithProof(resp)) => {
                 let (body_hashes, root_block) = &resp.proof;
@@ -793,21 +857,27 @@ impl crate::State {
                     hash: best_tip.hash,
                     chain_proof: (hashes, root_block),
                 });
+                dispatcher.push(crate::TransitionFrontierAction::PrefetchPoll);
             }
             Some(P2pRpcResponse::LedgerQuery(answer)) => match answer {
                 MinaLedgerSyncLedgerAnswerStableV2::ChildHashesAre(hashes) => {
                     // The hashes of a full subtree level, at most as deep as
                     // asked for: checked against the parent when received.
                     if hashes.len() >= 2 && hashes.len().is_power_of_two() {
+                        let resp =
+                            PeerLedgerQueryResponse::ChildHashes(hashes.iter().cloned().collect());
                         dispatcher.push(
                             TransitionFrontierSyncLedgerSnarkedAction::PeerQueryAddressSuccess {
                                 peer_id,
                                 rpc_id: id,
-                                response: PeerLedgerQueryResponse::ChildHashes(
-                                    hashes.iter().cloned().collect(),
-                                ),
+                                response: resp.clone(),
                             },
                         );
+                        dispatcher.push(crate::TransitionFrontierAction::PrefetchSnarkedSuccess {
+                            peer_id,
+                            rpc_id: id,
+                            response: resp,
+                        });
                     } else {
                         dispatcher.push(P2pChannelsRpcAction::SyncAnswerRejected { peer_id });
                         dispatcher.push(
@@ -817,35 +887,55 @@ impl crate::State {
                                 error: PeerLedgerQueryError::DataUnavailable,
                             },
                         );
+                        dispatcher.push(crate::TransitionFrontierAction::PrefetchSnarkedError {
+                            peer_id,
+                            rpc_id: id,
+                        });
                     }
                 }
                 MinaLedgerSyncLedgerAnswerStableV2::ContentsAre(accounts) => {
+                    let resp =
+                        PeerLedgerQueryResponse::ChildAccounts(accounts.iter().cloned().collect());
                     dispatcher.push(
                         TransitionFrontierSyncLedgerSnarkedAction::PeerQueryAddressSuccess {
                             peer_id,
                             rpc_id: id,
-                            response: PeerLedgerQueryResponse::ChildAccounts(
-                                accounts.iter().cloned().collect(),
-                            ),
+                            response: resp.clone(),
                         },
                     );
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchSnarkedSuccess {
+                        peer_id,
+                        rpc_id: id,
+                        response: resp,
+                    });
                 }
                 MinaLedgerSyncLedgerAnswerStableV2::NumAccounts(count, contents_hash) => {
+                    let resp =
+                        PeerLedgerQueryResponse::NumAccounts(count.as_u64(), contents_hash.clone());
                     dispatcher.push(
                         TransitionFrontierSyncLedgerSnarkedAction::PeerQueryNumAccountsSuccess {
                             peer_id,
                             rpc_id: id,
-                            response: PeerLedgerQueryResponse::NumAccounts(
-                                count.as_u64(),
-                                contents_hash.clone(),
-                            ),
+                            response: resp.clone(),
                         },
                     );
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchSnarkedSuccess {
+                        peer_id,
+                        rpc_id: id,
+                        response: resp,
+                    });
                 }
             },
             Some(P2pRpcResponse::StagedLedgerAuxAndPendingCoinbasesAtBlock(parts)) => {
                 dispatcher.push(
                     TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchSuccess {
+                        peer_id,
+                        rpc_id: id,
+                        parts: parts.clone(),
+                    },
+                );
+                dispatcher.push(
+                    crate::TransitionFrontierAction::PrefetchStagedPartsSuccess {
                         peer_id,
                         rpc_id: id,
                         parts: parts.clone(),
@@ -858,11 +948,20 @@ impl crate::State {
                     dispatcher.push(P2pChannelsRpcAction::SyncAnswerRejected { peer_id });
                     return;
                 };
-                // Not the block asked for: the sync won't take it
-                // (`BlocksPeerQuerySuccess`), and its quick answer must not
-                // rank the peer as near.
+                // Not the block asked for: reject the peer and drop the
+                // unrequested block before any validation or prefetch caching.
                 if matches!(request, Some(P2pRpcRequest::Block(asked)) if asked != block.hash()) {
                     dispatcher.push(P2pChannelsRpcAction::SyncAnswerRejected { peer_id });
+                    dispatcher.push(TransitionFrontierSyncAction::BlocksPeerQueryError {
+                        peer_id,
+                        rpc_id: id,
+                        error: PeerBlockFetchError::DataUnavailable,
+                    });
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchBlockError {
+                        peer_id,
+                        rpc_id: id,
+                    });
+                    return;
                 }
                 // The hash we asked for covers the protocol state alone. As
                 // OCaml's catch-up does, check the rest of the header and the
@@ -889,12 +988,21 @@ impl crate::State {
                         rpc_id: id,
                         error,
                     });
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchBlockError {
+                        peer_id,
+                        rpc_id: id,
+                    });
                     return;
                 }
                 dispatcher.push(TransitionFrontierSyncAction::BlocksPeerQuerySuccess {
                     peer_id,
                     rpc_id: id,
-                    response: block,
+                    response: block.clone(),
+                });
+                dispatcher.push(crate::TransitionFrontierAction::PrefetchBlockSuccess {
+                    peer_id,
+                    rpc_id: id,
+                    block,
                 });
             }
             Some(P2pRpcResponse::Transaction(transaction)) => {

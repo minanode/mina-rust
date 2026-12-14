@@ -48,7 +48,7 @@ use mina_node::{
         user_command_verify::SnarkUserCommandVerifyId,
         user_command_verify_effectful::SnarkUserCommandVerifyService,
         work_verify::{SnarkWorkVerifyId, SnarkWorkVerifyService},
-        BlockVerifier, SnarkEvent, TransactionVerifier, VerifierSRS,
+        BlockVerifier, LazyVerifierSRS, SnarkEvent, TransactionVerifier, VerifierSRS,
     },
     snark_pool::SnarkPoolService,
     stats::Stats,
@@ -489,8 +489,8 @@ impl P2pServiceWebrtc for NodeTestingService {
         P2pServiceWebrtc::peers(&mut self.real)
     }
 
-    fn outgoing_init(&mut self, peer_id: PeerId) {
-        P2pServiceWebrtc::outgoing_init(&mut self.real, peer_id)
+    fn outgoing_init(&mut self, peer_id: PeerId, to_relay: bool) {
+        P2pServiceWebrtc::outgoing_init(&mut self.real, peer_id, to_relay)
     }
 
     fn incoming_init(&mut self, peer_id: PeerId, offer: webrtc::Offer) {
@@ -548,7 +548,7 @@ impl SnarkBlockVerifyService for NodeTestingService {
         &mut self,
         req_id: SnarkBlockVerifyId,
         verifier_index: BlockVerifier,
-        verifier_srs: Arc<VerifierSRS>,
+        verifier_srs: LazyVerifierSRS,
         block: VerifiableBlockWithHash,
     ) {
         match self.proof_kind() {
@@ -584,7 +584,7 @@ impl SnarkWorkVerifyService for NodeTestingService {
         &mut self,
         req_id: SnarkWorkVerifyId,
         verifier_index: TransactionVerifier,
-        verifier_srs: Arc<VerifierSRS>,
+        verifier_srs: LazyVerifierSRS,
         work: Vec<Snark>,
     ) {
         match self.proof_kind() {

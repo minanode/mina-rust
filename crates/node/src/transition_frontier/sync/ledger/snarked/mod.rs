@@ -5,6 +5,7 @@ mod transition_frontier_sync_ledger_snarked_actions;
 pub use transition_frontier_sync_ledger_snarked_actions::*;
 
 mod transition_frontier_sync_ledger_snarked_reducer;
+pub(crate) use transition_frontier_sync_ledger_snarked_reducer::MAX_PENDING_SNARKED_ADDRESSES;
 
 mod transition_frontier_sync_ledger_snarked_effects;
 
