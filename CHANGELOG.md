@@ -45,6 +45,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Header.protocol_version_status` does
   ([#73](https://github.com/minanode/mina-rust/pull/73))
 
+### Fixed
+
+- **Web node**: a sync could stop with "memory access out of bounds" when the
+  node's memory grew while its threads ran, probably because of a race in
+  Chrome. The node now reserves 1 GiB before it starts them
+  ([#78](https://github.com/minanode/mina-rust/pull/78))
+
 ## [0.23.1] - 2026-12-01
 
 0.23.1 fixes a bug that stopped a long-running node from adding gossiped
