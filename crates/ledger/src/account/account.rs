@@ -631,13 +631,9 @@ impl ZkAppUri {
             return default_zkapp_uri_hash();
         };
         let mut inputs = Inputs::new();
-        for c in zkapp_uri.0.as_slice() {
-            for j in 0..8 {
-                inputs.append_bool((c & (1 << j)) != 0);
-            }
-        }
+        inputs.append_bytes(zkapp_uri.0.as_slice());
         inputs.append_bool(true);
-        hash_with_kimchi(&MINA_ZKAPP_URI, &inputs.to_fields())
+        inputs.hash_with_kimchi(&MINA_ZKAPP_URI)
     }
 }
 

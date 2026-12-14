@@ -46,9 +46,13 @@ impl HashesMatrix {
         Self {
             matrix: BTreeMap::new(),
             ledger_depth,
-            empty_hashes: vec![None; ledger_depth],
+            empty_hashes: vec![None; ledger_depth + 1],
             nhashes: 0,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nhashes == 0
     }
 
     pub fn get(&self, addr: &Address) -> Option<&Fp> {
@@ -61,6 +65,13 @@ impl HashesMatrix {
         let old = self.matrix.insert(linear, hash);
         assert!(old.is_none());
         self.nhashes += 1;
+    }
+
+    pub fn set_or_replace(&mut self, addr: &Address, hash: Fp) {
+        let linear: u64 = addr.to_linear_index();
+        if self.matrix.insert(linear, hash).is_none() {
+            self.nhashes += 1;
+        }
     }
 
     /// Do not use directly. Used to forcefully reconstructing the hashes
@@ -125,8 +136,15 @@ impl HashesMatrix {
         };
 
         // If `depth` is out of bound, see `HASH_EMPTIES`
-        let hash = HASH_EMPTIES.lock().unwrap()[height];
-        self.empty_hashes[height] = Some(hash);
+        let hash = HASH_EMPTIES
+            .lock()
+            .unwrap()
+            .get(height)
+            .copied()
+            .unwrap_or_else(|| V2::empty_hash_at_height(height));
+        if let Some(slot) = self.empty_hashes.get_mut(height) {
+            *slot = Some(hash);
+        }
 
         hash
     }
@@ -136,7 +154,7 @@ impl HashesMatrix {
         *self = Self {
             matrix: BTreeMap::new(),
             ledger_depth,
-            empty_hashes: vec![None; ledger_depth],
+            empty_hashes: vec![None; ledger_depth + 1],
             nhashes: 0,
         }
     }

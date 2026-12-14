@@ -129,6 +129,10 @@ impl Database<V2> {
         self.with(|this| this.set_cached_hash(addr, hash))
     }
 
+    pub fn set_or_replace_cached_hash(&mut self, addr: &Address, hash: Fp) {
+        self.with(|this| this.set_or_replace_cached_hash(addr, hash))
+    }
+
     pub fn empty_hash_at_height(&mut self, height: usize) -> Fp {
         self.with(|this| this.empty_hash_at_height(height))
     }

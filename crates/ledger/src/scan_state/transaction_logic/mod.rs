@@ -54,7 +54,10 @@
 //! - [`zkapp_statement`]: zkApp statement types for proof generation
 
 use self::{
-    local_state::{apply_zkapp_command_first_pass, apply_zkapp_command_second_pass, LocalStateEnv},
+    local_state::{
+        apply_zkapp_command_first_pass, apply_zkapp_command_first_pass_without_hash,
+        apply_zkapp_command_second_pass, LocalStateEnv,
+    },
     protocol_state::{GlobalState, ProtocolStateView},
     signed_command::{SignedCommand, SignedCommandPayload},
     transaction_applied::{
@@ -106,8 +109,9 @@ pub mod verifiable;
 pub mod zkapp_command;
 pub mod zkapp_statement;
 pub use transaction_partially_applied::{
-    apply_transaction_first_pass, apply_transaction_second_pass, apply_transactions,
-    apply_user_command, set_with_location, AccountState,
+    apply_transaction_first_pass, apply_transaction_first_pass_without_hash,
+    apply_transaction_second_pass, apply_transactions, apply_user_command, set_with_location,
+    AccountState,
 };
 pub use transaction_union_payload::{
     account_check_timing, add_amount, checked_cons_signed_command_payload,

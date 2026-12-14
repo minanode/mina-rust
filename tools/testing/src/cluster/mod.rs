@@ -441,9 +441,9 @@ impl Cluster {
             snark: SnarkConfig {
                 // TODO(binier): use cache
                 block_verifier_index: self.block_verifier_index.clone(),
-                block_verifier_srs: self.verifier_srs.clone(),
+                block_verifier_srs: self.verifier_srs.clone().into(),
                 work_verifier_index: self.work_verifier_index.clone(),
-                work_verifier_srs: self.verifier_srs.clone(),
+                work_verifier_srs: self.verifier_srs.clone().into(),
             },
             global: GlobalConfig {
                 build: BuildEnv::get().into(),

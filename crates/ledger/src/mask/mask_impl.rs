@@ -693,8 +693,311 @@ impl MaskImpl {
         matrix.get(addr).copied()
     }
 
+    /// Returns a cached hash at `addr` from this mask or, if this mask owns no
+    /// accounts under `addr`, from its parent chain, without triggering any
+    /// hashing.
+    pub fn get_cached_hash_or_parent(&self, addr: &Address) -> Option<Fp> {
+        match self {
+            Root { database, .. } => database.get_cached_hash(addr),
+            Attached {
+                hashes,
+                owning_account,
+                parent,
+                depth,
+                ..
+            } => {
+                if let Some(hash) = hashes.get(addr).copied() {
+                    return Some(hash);
+                }
+                if !owns_accounts_under(owning_account, addr, *depth) {
+                    parent.with(|p| p.get_cached_hash_or_parent(addr))
+                } else {
+                    None
+                }
+            }
+            Unattached { hashes, .. } => hashes.get(addr).copied(),
+        }
+    }
+
+    /// Batch version of [`Self::get_cached_hash_or_parent`]: fills `out[i]` for
+    /// every `addrs[i]` whose slot is still `None`, acquiring each mask/database
+    /// lock at most once.
+    pub fn fill_cached_hashes_or_parent(&self, addrs: &[Address], out: &mut [Option<Fp>]) {
+        match self {
+            Root { database, .. } => database.with(|db| {
+                for (addr, slot) in addrs.iter().zip(out.iter_mut()) {
+                    if slot.is_none() {
+                        *slot = db.hashes_matrix.get(addr).copied();
+                    }
+                }
+            }),
+            Attached {
+                hashes,
+                owning_account,
+                parent,
+                depth,
+                ..
+            } => {
+                let mut parent_indices = Vec::new();
+                for (i, (addr, slot)) in addrs.iter().zip(out.iter_mut()).enumerate() {
+                    if slot.is_some() {
+                        continue;
+                    }
+                    if let Some(hash) = hashes.get(addr).copied() {
+                        *slot = Some(hash);
+                    } else if !owns_accounts_under(owning_account, addr, *depth) {
+                        parent_indices.push(i);
+                    }
+                }
+                if !parent_indices.is_empty() {
+                    let parent_addrs: Vec<Address> =
+                        parent_indices.iter().map(|&i| addrs[i].clone()).collect();
+                    let mut parent_out = vec![None; parent_addrs.len()];
+                    parent.with(|p| p.fill_cached_hashes_or_parent(&parent_addrs, &mut parent_out));
+                    for (i, fp) in parent_indices.into_iter().zip(parent_out) {
+                        out[i] = fp;
+                    }
+                }
+            }
+            Unattached { hashes, .. } => {
+                for (addr, slot) in addrs.iter().zip(out.iter_mut()) {
+                    if slot.is_none() {
+                        *slot = hashes.get(addr).copied();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compares incoming subtree `accounts` starting at `first` (within a
+    /// subtree of `capacity` leaves) against this mask and its parent chain
+    /// under a single lock per layer and without cloning existing accounts.
+    /// Returns `(destructive, unchanged, cached_leaf_hashes)`.
+    pub fn diff_subtree_accounts(
+        &self,
+        first: u64,
+        capacity: u64,
+        accounts: &[Account],
+    ) -> (bool, Vec<bool>, Vec<Option<Fp>>) {
+        let mut unchanged = vec![false; accounts.len()];
+        let mut cached_leaf_hashes = vec![None; accounts.len()];
+        let max_slot = self
+            .last_filled()
+            .map_or(0, |a| a.to_index().0.saturating_add(1));
+        let end = first.saturating_add(capacity).min(max_slot);
+        if end <= first {
+            return (false, unchanged, cached_leaf_hashes);
+        }
+        let span = (end - first) as usize;
+        let mut resolved = vec![false; span];
+        let mut destructive = false;
+        self.diff_subtree_layer(
+            first,
+            end,
+            accounts,
+            &mut resolved,
+            &mut unchanged,
+            &mut cached_leaf_hashes,
+            &mut destructive,
+        );
+        (destructive, unchanged, cached_leaf_hashes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_subtree_layer(
+        &self,
+        first: u64,
+        end: u64,
+        accounts: &[Account],
+        resolved: &mut [bool],
+        unchanged: &mut [bool],
+        cached_leaf_hashes: &mut [Option<Fp>],
+        destructive: &mut bool,
+    ) {
+        match self {
+            Root { database, .. } => database.with(|db| {
+                let depth = db.depth() as usize;
+                for (offset, res) in resolved.iter_mut().enumerate() {
+                    if *res {
+                        continue;
+                    }
+                    let index = first + offset as u64;
+                    if let Some(old) = db.slot(index) {
+                        *res = true;
+                        match accounts.get(offset) {
+                            Some(new) if new.id() == old.id() => {
+                                if new == old.as_ref() {
+                                    unchanged[offset] = true;
+                                    let leaf_addr = Address::from_index(AccountIndex(index), depth);
+                                    cached_leaf_hashes[offset] =
+                                        db.hashes_matrix.get(&leaf_addr).copied();
+                                }
+                            }
+                            _ => {
+                                *destructive = true;
+                            }
+                        }
+                    }
+                }
+            }),
+            Attached {
+                owning_account,
+                hashes,
+                parent,
+                depth,
+                ..
+            } => {
+                let depth = *depth as usize;
+                for (idx, old) in owning_account.range(AccountIndex(first)..AccountIndex(end)) {
+                    let offset = (idx.0 - first) as usize;
+                    if resolved[offset] {
+                        continue;
+                    }
+                    resolved[offset] = true;
+                    match accounts.get(offset) {
+                        Some(new) if new.id() == old.id() => {
+                            if new == old {
+                                unchanged[offset] = true;
+                                let leaf_addr = Address::from_index(*idx, depth);
+                                cached_leaf_hashes[offset] = hashes.get(&leaf_addr).copied();
+                            }
+                        }
+                        _ => {
+                            *destructive = true;
+                        }
+                    }
+                }
+                if resolved.iter().any(|&r| !r) {
+                    parent.with(|p| {
+                        p.diff_subtree_layer(
+                            first,
+                            end,
+                            accounts,
+                            resolved,
+                            unchanged,
+                            cached_leaf_hashes,
+                            destructive,
+                        )
+                    });
+                }
+            }
+            Unattached {
+                owning_account,
+                hashes,
+                depth,
+                ..
+            } => {
+                let depth = *depth as usize;
+                for (idx, old) in owning_account.range(AccountIndex(first)..AccountIndex(end)) {
+                    let offset = (idx.0 - first) as usize;
+                    if resolved[offset] {
+                        continue;
+                    }
+                    resolved[offset] = true;
+                    match accounts.get(offset) {
+                        Some(new) if new.id() == old.id() => {
+                            if new == old {
+                                unchanged[offset] = true;
+                                let leaf_addr = Address::from_index(*idx, depth);
+                                cached_leaf_hashes[offset] = hashes.get(&leaf_addr).copied();
+                            }
+                        }
+                        _ => {
+                            *destructive = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sets all accounts under `parent` and caches their leaf and inner hashes
+    /// under a single mask/database lock acquisition.
+    pub fn set_subtree_accounts_and_hashes(
+        &mut self,
+        parent: Address,
+        accounts: &[Box<Account>],
+        leaf_hashes: &[(Fp, bool)],
+        inner_hashes: &[(Address, Fp)],
+    ) -> Result<(), ()> {
+        self.set_all_accounts_rooted_at(parent.clone(), accounts)?;
+        let depth = self.depth() as usize;
+        match self {
+            Root { database, .. } => database.with(|db| {
+                for (leaf, &(fp, _)) in parent.iter_children(depth).zip(leaf_hashes) {
+                    db.hashes_matrix.set_or_replace(&leaf, fp);
+                }
+                for (addr, fp) in inner_hashes {
+                    db.hashes_matrix.set_or_replace(addr, *fp);
+                }
+            }),
+            Attached { hashes, .. } | Unattached { hashes, .. } => {
+                for (leaf, &(fp, _)) in parent.iter_children(depth).zip(leaf_hashes) {
+                    hashes.set_or_replace(&leaf, fp);
+                }
+                for (addr, fp) in inner_hashes {
+                    hashes.set_or_replace(addr, *fp);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies only changed/new accounts from `accounts` (where `!unchanged[i]`)
+    /// and caches newly computed leaf and inner hashes under a single lock.
+    pub fn apply_subtree_delta(
+        &mut self,
+        first: u64,
+        accounts: Vec<Account>,
+        unchanged: &[bool],
+        leaf_hashes: &[(Fp, bool)],
+        inner_hashes: &[(Address, Fp)],
+    ) {
+        let depth = self.depth() as usize;
+        for (i, account) in accounts.into_iter().enumerate() {
+            if !unchanged[i] {
+                let leaf_addr = Address::from_index(AccountIndex(first + i as u64), depth);
+                self.set(leaf_addr, Box::new(account));
+            }
+        }
+        match self {
+            Root { database, .. } => database.with(|db| {
+                for (i, &(fp, reused_hash)) in leaf_hashes.iter().enumerate() {
+                    if !reused_hash {
+                        let leaf_addr = Address::from_index(AccountIndex(first + i as u64), depth);
+                        db.hashes_matrix.set_or_replace(&leaf_addr, fp);
+                    }
+                }
+                for (addr, fp) in inner_hashes {
+                    db.hashes_matrix.set_or_replace(addr, *fp);
+                }
+            }),
+            Attached { hashes, .. } | Unattached { hashes, .. } => {
+                for (i, &(fp, reused_hash)) in leaf_hashes.iter().enumerate() {
+                    if !reused_hash {
+                        let leaf_addr = Address::from_index(AccountIndex(first + i as u64), depth);
+                        hashes.set_or_replace(&leaf_addr, fp);
+                    }
+                }
+                for (addr, fp) in inner_hashes {
+                    hashes.set_or_replace(addr, *fp);
+                }
+            }
+        }
+    }
+
     pub fn set_cached_hash_unchecked(&mut self, addr: &Address, hash: Fp) {
         self.set_cached_hash(addr, hash)
+    }
+
+    pub fn set_or_replace_cached_hash_unchecked(&mut self, addr: &Address, hash: Fp) {
+        let matrix = match self {
+            Root { database, .. } => return database.set_or_replace_cached_hash(addr, hash),
+            Attached { hashes, .. } => hashes,
+            Unattached { hashes, .. } => hashes,
+        };
+
+        matrix.set_or_replace(addr, hash);
     }
 
     fn set_cached_hash(&mut self, addr: &Address, hash: Fp) {
@@ -871,6 +1174,10 @@ impl MaskImpl {
         match self.get_cached_hash(&addr) {
             Some(hash) => hash,
             None => {
+                let empty_child = self.empty_hash_at_height(current_depth - 1);
+                if left_hash == empty_child && right_hash == empty_child {
+                    return self.empty_hash_at_height(current_depth);
+                }
                 let hash = V2::hash_node(current_depth - 1, left_hash, right_hash);
                 self.set_cached_hash(&addr, hash);
                 hash

@@ -57,6 +57,7 @@ fn monotonic_ms() -> f64 {
 /// This must not be called from the main thread.
 pub async fn init_rayon() -> Result<(), JsValue> {
     let built = build_pool().await;
+    thread::set_rayon_pool_ready(built.is_ok());
     POOL.store(
         if built.is_ok() { READY } else { FAILED },
         Ordering::Release,

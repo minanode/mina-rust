@@ -1,6 +1,4 @@
-use std::sync::Arc;
-
-use crate::{block_verify::VerifiableBlockWithHash, BlockVerifier, VerifierSRS};
+use crate::{block_verify::VerifiableBlockWithHash, BlockVerifier, LazyVerifierSRS};
 
 use super::SnarkBlockVerifyId;
 
@@ -9,7 +7,7 @@ pub trait SnarkBlockVerifyService: redux::Service {
         &mut self,
         req_id: SnarkBlockVerifyId,
         verifier_index: BlockVerifier,
-        verifier_srs: Arc<VerifierSRS>,
+        verifier_srs: LazyVerifierSRS,
         block: VerifiableBlockWithHash,
     );
 }

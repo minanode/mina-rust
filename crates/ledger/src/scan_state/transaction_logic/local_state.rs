@@ -639,10 +639,45 @@ where
     L: LedgerNonSnark,
     F: Fn(&mut A, &GlobalState<L>, &LocalStateEnv<L>),
 {
+    apply_zkapp_command_first_pass_aux_impl(
+        constraint_constants,
+        global_slot,
+        state_view,
+        init,
+        f,
+        fee_excess,
+        supply_increase,
+        ledger,
+        command,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_zkapp_command_first_pass_aux_impl<A, F, L>(
+    constraint_constants: &ConstraintConstants,
+    global_slot: Slot,
+    state_view: &ProtocolStateView,
+    init: &mut A,
+    f: F,
+    fee_excess: Option<Signed<Amount>>,
+    supply_increase: Option<Signed<Amount>>,
+    ledger: &mut L,
+    command: &ZkAppCommand,
+    compute_previous_hash: bool,
+) -> Result<ZkappCommandPartiallyApplied<L>, String>
+where
+    L: LedgerNonSnark,
+    F: Fn(&mut A, &GlobalState<L>, &LocalStateEnv<L>),
+{
     let fee_excess = fee_excess.unwrap_or_else(Signed::zero);
     let supply_increase = supply_increase.unwrap_or_else(Signed::zero);
 
-    let previous_hash = ledger.merkle_root();
+    let previous_hash = if compute_previous_hash {
+        ledger.merkle_root()
+    } else {
+        Fp::zero()
+    };
     let original_first_pass_account_states = {
         let id = command.fee_payer();
         let location = {
@@ -728,7 +763,7 @@ where
     L: LedgerNonSnark,
 {
     let mut acc = ();
-    let partial_stmt = apply_zkapp_command_first_pass_aux(
+    apply_zkapp_command_first_pass_aux_impl(
         constraint_constants,
         global_slot,
         state_view,
@@ -738,9 +773,35 @@ where
         supply_increase,
         ledger,
         command,
-    )?;
+        true,
+    )
+}
 
-    Ok(partial_stmt)
+pub fn apply_zkapp_command_first_pass_without_hash<L>(
+    constraint_constants: &ConstraintConstants,
+    global_slot: Slot,
+    state_view: &ProtocolStateView,
+    fee_excess: Option<Signed<Amount>>,
+    supply_increase: Option<Signed<Amount>>,
+    ledger: &mut L,
+    command: &ZkAppCommand,
+) -> Result<ZkappCommandPartiallyApplied<L>, String>
+where
+    L: LedgerNonSnark,
+{
+    let mut acc = ();
+    apply_zkapp_command_first_pass_aux_impl(
+        constraint_constants,
+        global_slot,
+        state_view,
+        &mut acc,
+        |_acc, _g, _l| {},
+        fee_excess,
+        supply_increase,
+        ledger,
+        command,
+        false,
+    )
 }
 
 pub fn apply_zkapp_command_second_pass_aux<A, F, L>(

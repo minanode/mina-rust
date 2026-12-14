@@ -48,7 +48,7 @@ use mina_node::{
         user_command_verify::SnarkUserCommandVerifyId,
         user_command_verify_effectful::SnarkUserCommandVerifyService,
         work_verify::{SnarkWorkVerifyId, SnarkWorkVerifyService},
-        BlockVerifier, SnarkEvent, TransactionVerifier, VerifierSRS,
+        BlockVerifier, LazyVerifierSRS, SnarkEvent, TransactionVerifier, VerifierSRS,
     },
     snark_pool::SnarkPoolService,
     stats::Stats,
@@ -548,7 +548,7 @@ impl SnarkBlockVerifyService for NodeTestingService {
         &mut self,
         req_id: SnarkBlockVerifyId,
         verifier_index: BlockVerifier,
-        verifier_srs: Arc<VerifierSRS>,
+        verifier_srs: LazyVerifierSRS,
         block: VerifiableBlockWithHash,
     ) {
         match self.proof_kind() {
@@ -584,7 +584,7 @@ impl SnarkWorkVerifyService for NodeTestingService {
         &mut self,
         req_id: SnarkWorkVerifyId,
         verifier_index: TransactionVerifier,
-        verifier_srs: Arc<VerifierSRS>,
+        verifier_srs: LazyVerifierSRS,
         work: Vec<Snark>,
     ) {
         match self.proof_kind() {

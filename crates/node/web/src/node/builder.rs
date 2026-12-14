@@ -327,6 +327,8 @@ impl NodeBuilder {
             anyhow::anyhow!("transaction verifier index not set on the node builder!")
         })?;
 
+        let srs = mina_node::snark::LazyVerifierSRS::ready(srs);
+
         let mut transition_frontier = TransitionFrontierConfig::new(self.genesis_config);
         transition_frontier.persist = self.persist;
 

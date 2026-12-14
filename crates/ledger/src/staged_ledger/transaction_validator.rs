@@ -37,7 +37,7 @@ pub fn apply_transaction_first_pass(
     transaction: &Transaction,
 ) -> Result<TransactionPartiallyApplied<Mask>, String> {
     within_mask(ledger.clone(), |ledger| {
-        transaction_logic::apply_transaction_first_pass(
+        transaction_logic::apply_transaction_first_pass_without_hash(
             constraint_constants,
             global_slot,
             txn_state_view,

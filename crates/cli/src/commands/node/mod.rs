@@ -1192,7 +1192,7 @@ impl Node {
         // the uptime prover's pool uses. It is reserved address space: only
         // the pages a thread touches use memory.
         rayon::ThreadPoolBuilder::new()
-            .num_threads(num_cpus::get().max(2) - 1)
+            .num_threads(num_cpus::get().max(1))
             .stack_size(64 * 1024 * 1024)
             .thread_name(|i| format!("mina_rayon_{i}"))
             .build_global()
@@ -1439,21 +1439,51 @@ impl Node {
             node_builder.initial_peers_from_url(url)?;
         }
 
-        // Build SNARK verifiers
-        let block_verifier_index = BlockVerifier::make();
-        let work_verifier_index = TransactionVerifier::make();
-        node_builder
-            .block_verifier_index(block_verifier_index.clone())
-            .work_verifier_index(work_verifier_index.clone());
+        // Build or load SNARK verifiers and the Vesta (`Fp`) SRS.
+        // For non-producer nodes, build them on background threads so P2P dials
+        // seeds and discovers peers immediately while the SRS/verifiers warm up.
+        let (block_verifier_index, work_verifier_index) = if self.producer_key.is_some() {
+            let (verifier_srs, (block_verifier_index, work_verifier_index)) =
+                rayon::join(mina_snark::get_srs_parallel, || {
+                    let block = BlockVerifier::make();
+                    let work = TransactionVerifier::make();
+                    (block, work)
+                });
+            node_builder
+                .verifier_srs(verifier_srs)
+                .block_verifier_index(block_verifier_index.clone())
+                .work_verifier_index(work_verifier_index.clone());
+            (Some(block_verifier_index), Some(work_verifier_index))
+        } else {
+            let verifier_srs = mina_snark::LazyVerifierSRS::make_lazy();
+            let block_verifier_index = BlockVerifier::make_lazy();
+            let work_verifier_index = TransactionVerifier::make_lazy();
+            let srs_bg = verifier_srs.clone();
+            let block_bg = block_verifier_index.clone();
+            let work_bg = work_verifier_index.clone();
+            let _ = std::thread::Builder::new()
+                .name("snark-srs-init".into())
+                .spawn(move || {
+                    let _ = &*srs_bg;
+                });
+            let _ = std::thread::Builder::new()
+                .name("snark-verifiers-init".into())
+                .spawn(move || {
+                    let _ = &*block_bg;
+                    let _ = &*work_bg;
+                });
+            node_builder
+                .verifier_srs(verifier_srs)
+                .block_verifier_index(block_verifier_index)
+                .work_verifier_index(work_verifier_index);
+            (None, None)
+        };
 
         // Initialize block producer (optional)
         if let Some(producer_key_path) = self.producer_key {
             let password = &producer_key_password;
             mina_node::core::info!(mina_node::core::log::system_time(); summary = "loading block producer provers");
-            producer_prover_preload(BlockProver::make(
-                Some(block_verifier_index),
-                Some(work_verifier_index),
-            ))?;
+            producer_prover_preload(BlockProver::make(block_verifier_index, work_verifier_index))?;
             mina_node::core::info!(mina_node::core::log::system_time(); summary = "loaded block producer provers");
             node_builder.block_producer_from_file(producer_key_path, password, None)?;
             node_builder.block_inject_delay_ms(self.block_inject_delay_ms)?;

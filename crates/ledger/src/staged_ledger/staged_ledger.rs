@@ -39,7 +39,8 @@ use crate::{
         },
         snark_work::spec,
         transaction_logic::{
-            apply_transaction_first_pass, apply_transaction_second_pass, local_state::LocalState,
+            apply_transaction_first_pass, apply_transaction_first_pass_without_hash,
+            apply_transaction_second_pass, local_state::LocalState,
             protocol_state::ProtocolStateView,
             transaction_partially_applied::TransactionPartiallyApplied, valid,
             zkapp_command::MaybeWithStatus, CoinbaseFeeTransfer, Transaction, TransactionStatus,
@@ -212,7 +213,7 @@ impl StagedLedger {
         first_pass_ledger_target: LedgerHash,
     ) -> Result<Self, String>
     where
-        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2,
+        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2 + Sync,
     {
         let pending_coinbase_stack = pending_coinbase_collection.latest_stack(false);
 
@@ -332,7 +333,7 @@ impl StagedLedger {
                                 txn_state_view: &ProtocolStateView,
                                 ledger: &mut Mask,
                                 transaction: &Transaction| {
-            apply_transaction_first_pass(
+            apply_transaction_first_pass_without_hash(
                 constraint_constants,
                 global_slot,
                 txn_state_view,
@@ -350,7 +351,7 @@ impl StagedLedger {
              txn_state_view: &ProtocolStateView,
              sparse_ledger: &mut SparseLedger,
              transaction: &Transaction| {
-                apply_transaction_first_pass(
+                apply_transaction_first_pass_without_hash(
                     constraint_constants,
                     global_slot,
                     txn_state_view,
@@ -404,7 +405,7 @@ impl StagedLedger {
         get_state: F,
     ) -> Result<Self, String>
     where
-        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2,
+        F: Fn(Fp) -> MinaStateProtocolStateValueStableV2 + Sync,
     {
         Self::of_scan_state_pending_coinbases_and_snarked_ledger_prime(
             constraint_constants,
@@ -591,7 +592,7 @@ impl StagedLedger {
             Self::push_coinbase(&pending_coinbase_stack_state.pc.target, txn);
         let new_init_stack = Self::push_coinbase(&pending_coinbase_stack_state.init_stack, txn);
 
-        let partially_applied_transaction = apply_transaction_first_pass(
+        let partially_applied_transaction = apply_transaction_first_pass_without_hash(
             constraint_constants,
             global_slot,
             txn_state_view,
