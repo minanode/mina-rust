@@ -1,5 +1,6 @@
 //! The fast sync from OCaml libp2p peers: the limit on requests per peer, its
-//! off position, and when the next ledger's accounts are fetched early.
+//! off position, when the next ledger's accounts are fetched early, and which
+//! blocks have their proofs checked early.
 use super::{
     webrtc_pipeline_sync_tests::{at, node, pending_rpc_ids, run},
     *,
@@ -321,4 +322,55 @@ fn the_next_ledgers_accounts_wait_for_all_the_active_ledgers_hashes() {
     let prefetch = &state.transition_frontier.prefetch.snarked[&next];
     assert!(prefetch.acct_queue_seeded);
     assert_eq!(prefetch.acct_queue, [(changed, c)].into());
+}
+
+/// The proofs of the last five blocks are checked early, as the sync checks
+/// no others. Not those of the block next to apply: the apply checks them.
+#[test]
+fn proofs_are_checked_early_for_the_last_blocks_but_not_the_next() {
+    use crate::transition_frontier::sync::TransitionFrontierSyncBlockState as BlockState;
+
+    let mut blocks = vec![];
+    for height in 100..=107 {
+        let mut template = template_block();
+        let consensus = &mut template.header.protocol_state.body.consensus_state;
+        consensus.blockchain_length = height.into();
+        blocks.push(block(&template, height.into(), blocks.last(), 7));
+    }
+    let sync = |applied: usize| TransitionFrontierSyncState::BlocksPending {
+        time: at(0),
+        chain: blocks
+            .iter()
+            .enumerate()
+            .map(|(i, block)| {
+                if i < applied {
+                    BlockState::ApplySuccess {
+                        time: at(0),
+                        block: AppliedBlock {
+                            block: block.clone(),
+                            just_emitted_a_proof: false,
+                        },
+                    }
+                } else {
+                    BlockState::FetchSuccess {
+                        time: at(0),
+                        block: block.clone(),
+                    }
+                }
+            })
+            .collect(),
+        root_snarked_ledger_updates: Default::default(),
+        needed_protocol_states: Default::default(),
+    };
+    let early = |applied| -> Vec<u32> {
+        let sync = sync(applied);
+        blocks[applied..]
+            .iter()
+            .filter(|b| sync.may_check_proofs_early(b))
+            .map(|b| b.height())
+            .collect()
+    };
+    assert_eq!(early(1), [103, 104, 105, 106, 107]);
+    assert_eq!(early(3), [104, 105, 106, 107]);
+    assert!(early(7).is_empty());
 }

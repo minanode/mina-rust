@@ -106,6 +106,14 @@ pub fn transition_frontier_effects<S: crate::Service>(
                             stats.syncing_blocks_init(chain);
                         }
                     }
+                    #[cfg(target_family = "wasm")]
+                    if matches!(
+                        store.state.get().transition_frontier.sync,
+                        TransitionFrontierSyncState::BlocksPending { .. }
+                    ) {
+                        maybe_warm_zkapp_verifier_srs();
+                    }
+                    preverify_tail_blocks_for_sync(store);
                 }
                 TransitionFrontierSyncAction::LedgerStakingPending => {
                     if let Some(stats) = store.service.stats() {
@@ -173,6 +181,9 @@ pub fn transition_frontier_effects<S: crate::Service>(
                             stats.syncing_blocks_init(chain);
                         }
                     }
+                    #[cfg(target_family = "wasm")]
+                    maybe_warm_zkapp_verifier_srs();
+                    preverify_tail_blocks_for_sync(store);
                 }
                 TransitionFrontierSyncAction::BlocksPeersQuery => {}
                 TransitionFrontierSyncAction::BlocksPeerQueryInit { .. } => {}
@@ -187,7 +198,36 @@ pub fn transition_frontier_effects<S: crate::Service>(
                     }
                 }
                 TransitionFrontierSyncAction::BlocksPeerQueryError { .. } => {}
-                TransitionFrontierSyncAction::BlocksPeerQuerySuccess { .. } => {}
+                TransitionFrontierSyncAction::BlocksPeerQuerySuccess { ref response, .. } => {
+                    let check_early = store
+                        .state()
+                        .transition_frontier
+                        .sync
+                        .may_check_proofs_early(response);
+                    let root_staged_hashes = if check_early {
+                        match &store.state().transition_frontier.sync {
+                            TransitionFrontierSyncState::BlocksPending { chain, .. } => chain
+                                .first()
+                                .and_then(|b| b.block())
+                                .map(|r| r.staged_ledger_hashes().clone()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    crate::ledger::LedgerService::preconvert_block_diff(
+                        &store.service,
+                        response.clone(),
+                        check_early && root_staged_hashes.is_none(),
+                    );
+                    if let Some(root_staged_hashes) = root_staged_hashes {
+                        crate::ledger::LedgerService::preverify_tail_zkapps(
+                            &store.service,
+                            root_staged_hashes,
+                            vec![response.clone()],
+                        );
+                    }
+                }
                 TransitionFrontierSyncAction::BlocksFetchSuccess { ref hash } => {
                     if let Some(stats) = store.service.stats() {
                         if let Some(state) =
@@ -297,6 +337,8 @@ pub fn transition_frontier_effects<S: crate::Service>(
                 if let Some(stats) = store.service.stats() {
                     stats.restore_done(meta.time());
                 }
+                #[cfg(target_family = "wasm")]
+                maybe_warm_zkapp_verifier_srs();
             }
             synced_effects(&meta, store);
             // A new best chain: hand it to the frontier store (R20 D4).
@@ -393,7 +435,16 @@ pub fn transition_frontier_effects<S: crate::Service>(
                 .blocks_ready
                 .contains_key(block.hash())
             {
-                crate::ledger::LedgerService::preconvert_block_diff(&store.service, block);
+                let check_early = store
+                    .state()
+                    .transition_frontier
+                    .sync
+                    .may_check_proofs_early(&block);
+                crate::ledger::LedgerService::preconvert_block_diff(
+                    &store.service,
+                    block,
+                    check_early,
+                );
             }
         }
         TransitionFrontierAction::PrefetchStagedPartsPending { .. }
@@ -438,6 +489,62 @@ pub fn transition_frontier_effects<S: crate::Service>(
             }
         }
     }
+}
+
+fn preverify_tail_blocks_for_sync<S: crate::Service>(
+    store: &redux::Store<crate::State, S, crate::Action>,
+) {
+    let sync = &store.state().transition_frontier.sync;
+    let TransitionFrontierSyncState::BlocksPending { chain, .. } = sync else {
+        return;
+    };
+    // Only pre-verify during multi-block catch-up so synced nodes and block
+    // producers do not duplicate proof work on live gossip or own blocks.
+    if sync.pending_count() <= 1 {
+        return;
+    }
+    let Some(root_staged_hashes) = chain
+        .first()
+        .and_then(|b| b.block())
+        .map(|r| r.staged_ledger_hashes().clone())
+    else {
+        return;
+    };
+    let tail_blocks: Vec<_> = chain
+        .iter()
+        .filter_map(|b| match b {
+            super::sync::TransitionFrontierSyncBlockState::FetchSuccess { block, .. } => {
+                sync.may_check_proofs_early(block).then(|| block.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if !tail_blocks.is_empty() {
+        crate::ledger::LedgerService::preverify_tail_zkapps(
+            &store.service,
+            root_staged_hashes,
+            tail_blocks,
+        );
+    }
+}
+
+/// On wasm, warm the wrap-curve (`Fq`) SRS and zkApp verifier index templates
+/// once on the Rayon pool after the initial best-tip block proof has been
+/// checked: once staking hashes finish, on entering `BlocksPending`, or when a
+/// restore from the frontier store is done. Not at the start of the restore:
+/// the warm-up would take the Rayon pool from the blocks it applies, and only
+/// the last few of them have zkApp proofs to check, if any.
+#[cfg(target_family = "wasm")]
+fn maybe_warm_zkapp_verifier_srs() {
+    if !crate::ledger::ledger_manager::can_check_proofs_early() {
+        return;
+    }
+    static ZKAPP_SRS_WARM_SPAWNED: std::sync::Once = std::sync::Once::new();
+    ZKAPP_SRS_WARM_SPAWNED.call_once(|| {
+        rayon::spawn(|| {
+            ledger::proofs::verifiers::warm_zkapp_verifier_srs_parallel();
+        });
+    });
 }
 
 fn prefetch_poll_effects<S: crate::Service>(

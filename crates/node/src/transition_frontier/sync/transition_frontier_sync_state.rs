@@ -444,6 +444,22 @@ impl TransitionFrontierSyncState {
         None
     }
 
+    /// Whether to check a fetched block's proofs ahead of its turn: only for
+    /// the last blocks, whose proofs the sync checks at all. The block next
+    /// to apply has them checked by the apply itself, right away, so an early
+    /// check would do the same work twice.
+    pub fn may_check_proofs_early(&self, block: &ArcBlockWithHash) -> bool {
+        let is_tail = self.best_tip().is_some_and(|tip| {
+            (tip.height().saturating_sub(block.height()) as usize)
+                < super::CATCHUP_BLOCK_VERIFY_TAIL_LENGTH
+        });
+        let is_next = self
+            .blocks_iter()
+            .find(|b| !b.is_apply_success())
+            .is_some_and(|b| b.block_hash() == block.hash());
+        is_tail && !is_next
+    }
+
     pub fn sync_phase(&self) -> SyncPhase {
         match self {
             TransitionFrontierSyncState::Idle
