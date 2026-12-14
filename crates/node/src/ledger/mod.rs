@@ -36,14 +36,23 @@ pub const LEDGER_DEPTH: usize =
 
 lazy_static::lazy_static! {
     /// Array size needs to be changed when the tree's depth change
-    static ref LEDGER_HASH_EMPTIES: [v2::LedgerHash; LEDGER_DEPTH + 1] = {
+    static ref LEDGER_FP_EMPTIES_BY_HEIGHT: [mina_curves::pasta::Fp; LEDGER_DEPTH + 1] = {
         use ledger::TreeVersion;
 
+        std::array::from_fn(|height| ledger::V2::empty_hash_at_height(height))
+    };
+
+    /// Array size needs to be changed when the tree's depth change
+    static ref LEDGER_HASH_EMPTIES: [v2::LedgerHash; LEDGER_DEPTH + 1] = {
         std::array::from_fn(|i| {
-            let hash = ledger::V2::empty_hash_at_height(LEDGER_DEPTH.saturating_sub(i));
+            let hash = LEDGER_FP_EMPTIES_BY_HEIGHT[LEDGER_DEPTH.saturating_sub(i)];
             v2::MinaBaseLedgerHash0StableV1(hash.into()).into()
         })
     };
+}
+
+pub fn ledger_empty_fp_at_height(height: usize) -> mina_curves::pasta::Fp {
+    LEDGER_FP_EMPTIES_BY_HEIGHT[height]
 }
 
 pub fn ledger_empty_hash_at_depth(depth: usize) -> v2::LedgerHash {

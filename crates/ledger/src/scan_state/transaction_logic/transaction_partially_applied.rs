@@ -197,38 +197,109 @@ pub fn apply_transaction_first_pass<L>(
 where
     L: LedgerNonSnark,
 {
+    apply_transaction_first_pass_impl(
+        constraint_constants,
+        global_slot,
+        txn_state_view,
+        ledger,
+        transaction,
+        true,
+    )
+}
+
+/// Applies the first pass of `transaction` without computing
+/// `ledger.merkle_root()` for `TransactionApplied::previous_hash`. Callers
+/// that only need the mutated ledger and transaction status (such as staged
+/// ledger reconstruction) avoid an O(depth) Merkle rehash per transaction.
+pub fn apply_transaction_first_pass_without_hash<L>(
+    constraint_constants: &ConstraintConstants,
+    global_slot: Slot,
+    txn_state_view: &ProtocolStateView,
+    ledger: &mut L,
+    transaction: &Transaction,
+) -> Result<TransactionPartiallyApplied<L>, String>
+where
+    L: LedgerNonSnark,
+{
+    apply_transaction_first_pass_impl(
+        constraint_constants,
+        global_slot,
+        txn_state_view,
+        ledger,
+        transaction,
+        false,
+    )
+}
+
+fn apply_transaction_first_pass_impl<L>(
+    constraint_constants: &ConstraintConstants,
+    global_slot: Slot,
+    txn_state_view: &ProtocolStateView,
+    ledger: &mut L,
+    transaction: &Transaction,
+    compute_previous_hash: bool,
+) -> Result<TransactionPartiallyApplied<L>, String>
+where
+    L: LedgerNonSnark,
+{
+    use ark_ff::Zero;
     use Transaction::*;
     use UserCommand::*;
 
-    let previous_hash = ledger.merkle_root();
     let txn_global_slot = &global_slot;
 
     match transaction {
-        Command(SignedCommand(cmd)) => apply_user_command(
-            constraint_constants,
-            txn_state_view,
-            txn_global_slot,
-            ledger,
-            cmd,
-        )
-        .map(|applied| {
-            TransactionPartiallyApplied::SignedCommand(FullyApplied {
-                previous_hash,
-                applied,
+        Command(SignedCommand(cmd)) => {
+            let previous_hash = if compute_previous_hash {
+                ledger.merkle_root()
+            } else {
+                Fp::zero()
+            };
+            apply_user_command(
+                constraint_constants,
+                txn_state_view,
+                txn_global_slot,
+                ledger,
+                cmd,
+            )
+            .map(|applied| {
+                TransactionPartiallyApplied::SignedCommand(FullyApplied {
+                    previous_hash,
+                    applied,
+                })
             })
-        }),
-        Command(ZkAppCommand(txn)) => apply_zkapp_command_first_pass(
-            constraint_constants,
-            global_slot,
-            txn_state_view,
-            None,
-            None,
-            ledger,
-            txn,
-        )
-        .map(Box::new)
-        .map(TransactionPartiallyApplied::ZkappCommand),
+        }
+        Command(ZkAppCommand(txn)) => {
+            let res = if compute_previous_hash {
+                apply_zkapp_command_first_pass(
+                    constraint_constants,
+                    global_slot,
+                    txn_state_view,
+                    None,
+                    None,
+                    ledger,
+                    txn,
+                )
+            } else {
+                apply_zkapp_command_first_pass_without_hash(
+                    constraint_constants,
+                    global_slot,
+                    txn_state_view,
+                    None,
+                    None,
+                    ledger,
+                    txn,
+                )
+            };
+            res.map(Box::new)
+                .map(TransactionPartiallyApplied::ZkappCommand)
+        }
         FeeTransfer(fee_transfer) => {
+            let previous_hash = if compute_previous_hash {
+                ledger.merkle_root()
+            } else {
+                Fp::zero()
+            };
             apply_fee_transfer(constraint_constants, txn_global_slot, ledger, fee_transfer).map(
                 |applied| {
                     TransactionPartiallyApplied::FeeTransfer(FullyApplied {
@@ -239,6 +310,11 @@ where
             )
         }
         Coinbase(coinbase) => {
+            let previous_hash = if compute_previous_hash {
+                ledger.merkle_root()
+            } else {
+                Fp::zero()
+            };
             apply_coinbase(constraint_constants, txn_global_slot, ledger, coinbase).map(|applied| {
                 TransactionPartiallyApplied::Coinbase(FullyApplied {
                     previous_hash,

@@ -19,13 +19,13 @@ use crate::{
 };
 use redux::{ActionMeta, Dispatcher, EnablingCondition};
 
-fn at(secs: u64) -> Timestamp {
+pub(super) fn at(secs: u64) -> Timestamp {
     Timestamp::new(secs.saturating_mul(1_000_000_000))
 }
 
 /// A node syncing the staking ledger from one peer, with `queued` account
 /// subtrees left to ask for.
-fn node(is_libp2p: bool, queued: usize) -> (crate::State, PeerId) {
+pub(super) fn node(is_libp2p: bool, queued: usize) -> (crate::State, PeerId) {
     let root = block(&template_block(), 100, None, 7);
     let mut state = sync_test_node(vec![AppliedBlock {
         block: root.clone(),
@@ -86,6 +86,7 @@ fn node(is_libp2p: bool, queued: usize) -> (crate::State, PeerId) {
                 pending_addresses: Default::default(),
                 unavailable_peers: Default::default(),
                 peer_query_errors: Default::default(),
+                confirmed_peers: Default::default(),
             }
             .into(),
         });
@@ -94,7 +95,11 @@ fn node(is_libp2p: bool, queued: usize) -> (crate::State, PeerId) {
 
 /// Runs `action` and what it queues, depth first and checking each action
 /// when it runs, as the store does, without effects. Returns what ran.
-fn run(state: &mut crate::State, action: impl Into<crate::Action>, now: Timestamp) -> Vec<String> {
+pub(super) fn run(
+    state: &mut crate::State,
+    action: impl Into<crate::Action>,
+    now: Timestamp,
+) -> Vec<String> {
     fn go(state: &mut crate::State, action: crate::Action, now: Timestamp, ran: &mut Vec<String>) {
         if !action.is_enabled(state, now) {
             return;
@@ -118,7 +123,7 @@ fn run(state: &mut crate::State, action: impl Into<crate::Action>, now: Timestam
     ran
 }
 
-fn pending_rpc_ids(state: &crate::State, peer: &PeerId) -> Vec<u64> {
+pub(super) fn pending_rpc_ids(state: &crate::State, peer: &PeerId) -> Vec<u64> {
     let Some(TransitionFrontierSyncLedgerSnarkedState::MerkleTreeSyncPending {
         pending_addresses,
         ..
@@ -144,13 +149,26 @@ fn pending_rpc_ids(state: &crate::State, peer: &PeerId) -> Vec<u64> {
 }
 
 /// One `PeersQuery` gives a WebRTC peer as many ledger queries as it takes at
-/// once, five, and a libp2p peer one, as before. Answers find their address
-/// by id, whichever slot the request went in.
+/// once, five, and a libp2p peer up to `MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS`
+/// (four). Answers find their address by id, whichever slot the request went in.
 #[test]
 fn a_webrtc_peer_takes_five_ledger_queries_at_once() {
     let (mut libp2p, peer) = node(true, 8);
     run(&mut libp2p, SnarkedAction::PeersQuery, at(0));
-    assert_eq!(pending_rpc_ids(&libp2p, &peer), vec![0]);
+    assert_eq!(
+        pending_rpc_ids(&libp2p, &peer),
+        (0..crate::p2p::channels::rpc::MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS as u64)
+            .collect::<Vec<_>>()
+    );
+    // While libp2p has pipelined ledger queries in flight, non-ledger RPCs
+    // wait for them to drain.
+    assert!(!P2pChannelsRpcAction::RequestSend {
+        peer_id: peer,
+        id: 4,
+        request: Box::new(P2pRpcRequest::BestTipWithProof),
+        on_init: None,
+    }
+    .is_enabled(&libp2p, at(0)));
 
     let (mut state, peer) = node(false, 8);
     run(&mut state, SnarkedAction::PeersQuery, at(0));
@@ -492,7 +510,15 @@ fn a_new_rpc_channel_starts_with_an_empty_pipeline() {
         );
         let channels = &state.p2p.get_ready_peer(&peer).unwrap().channels;
         assert!(channels.rpc_pipeline.requests.is_empty());
-        assert_eq!(channels.rpc_pipeline.enabled, !is_libp2p);
+        assert!(channels.rpc_pipeline.enabled);
+        assert_eq!(
+            channels.rpc_pipeline.peer_limit,
+            if is_libp2p {
+                crate::p2p::channels::rpc::MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS
+            } else {
+                MAX_P2P_RPC_REMOTE_CONCURRENT_REQUESTS
+            }
+        );
         // A new request may already have gone to the free slot (the ready
         // channel asks for a best tip); the old one does not count.
         assert!(!channels.is_rpc_unanswered(7));

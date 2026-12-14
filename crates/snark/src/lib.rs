@@ -115,6 +115,81 @@ mod snark_reducer;
 pub type VerifierIndex = ledger::proofs::VerifierIndex<mina_curves::pasta::Fq>;
 pub type VerifierSRS = poly_commitment::ipa::SRS<Vesta>;
 
+#[derive(Debug, Clone)]
+enum VerifierSRSSlot {
+    Ready(std::sync::Arc<VerifierSRS>),
+    Lazy(std::sync::Arc<std::sync::OnceLock<std::sync::Arc<VerifierSRS>>>),
+}
+
+/// Handle to [`VerifierSRS`] that can be initialized lazily on a background
+/// thread at startup so P2P dials immediately without waiting for SRS generation.
+#[derive(Debug, Clone)]
+pub struct LazyVerifierSRS(VerifierSRSSlot);
+
+impl LazyVerifierSRS {
+    pub fn ready(srs: std::sync::Arc<VerifierSRS>) -> Self {
+        Self(VerifierSRSSlot::Ready(srs))
+    }
+
+    pub fn make_lazy() -> Self {
+        Self(VerifierSRSSlot::Lazy(std::sync::Arc::new(
+            std::sync::OnceLock::new(),
+        )))
+    }
+
+    fn resolve_lazy(
+        cell: &std::sync::OnceLock<std::sync::Arc<VerifierSRS>>,
+    ) -> &std::sync::Arc<VerifierSRS> {
+        if let Some(srs) = cell.get() {
+            return srs;
+        }
+        // Build outside the `OnceLock` so a caller warming the SRS never blocks
+        // Rayon workers that dereference this handle; matches
+        // `ledger::verifier::get_srs_parallel`'s lock-free construction.
+        let srs = get_srs_parallel();
+        let _ = cell.set(srs);
+        cell.get().expect("lazy SRS initialized")
+    }
+
+    pub fn to_arc(&self) -> std::sync::Arc<VerifierSRS> {
+        match &self.0 {
+            VerifierSRSSlot::Ready(arc) => arc.clone(),
+            VerifierSRSSlot::Lazy(cell) => Self::resolve_lazy(cell).clone(),
+        }
+    }
+}
+
+impl From<std::sync::Arc<VerifierSRS>> for LazyVerifierSRS {
+    fn from(srs: std::sync::Arc<VerifierSRS>) -> Self {
+        Self::ready(srs)
+    }
+}
+
+impl std::ops::Deref for LazyVerifierSRS {
+    type Target = VerifierSRS;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            VerifierSRSSlot::Ready(arc) => arc,
+            VerifierSRSSlot::Lazy(cell) => Self::resolve_lazy(cell),
+        }
+    }
+}
+
+impl serde::Serialize for LazyVerifierSRS {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LazyVerifierSRS {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::ready(std::sync::Arc::new(VerifierSRS::deserialize(
+            deserializer,
+        )?)))
+    }
+}
+
 use redux::SubStore;
 pub trait SnarkStore<GlobalState>:
     SubStore<GlobalState, SnarkState, SubAction = SnarkAction>
@@ -128,4 +203,10 @@ impl<S, T: SubStore<S, SnarkState, SubAction = SnarkAction>> SnarkStore<S> for T
 /// TODO: Use directly from proof-systems (<https://github.com/o1-labs/mina-rust/issues/1749>)
 pub fn get_srs() -> std::sync::Arc<poly_commitment::ipa::SRS<Vesta>> {
     ledger::verifier::get_srs::<mina_curves::pasta::Fp>()
+}
+
+/// Parallel variant of [`get_srs`] for callers that have already built the
+/// global Rayon pool.
+pub fn get_srs_parallel() -> std::sync::Arc<poly_commitment::ipa::SRS<Vesta>> {
+    ledger::verifier::get_srs_parallel::<mina_curves::pasta::Fp>()
 }

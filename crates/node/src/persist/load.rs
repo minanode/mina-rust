@@ -97,7 +97,7 @@ use ledger::{
 use mina_core::block::{prevalidate, ArcBlockWithHash};
 use mina_curves::pasta::Fp;
 use mina_p2p_messages::{binprot::BinProtRead, v2};
-use mina_snark::VerifierSRS;
+use mina_snark::LazyVerifierSRS;
 use rayon::prelude::*;
 // `std::time::Instant` isn't there in the browser (I5e).
 use redux::Instant;
@@ -309,7 +309,7 @@ pub struct PersistLoadRequest {
 #[derive(Clone)]
 pub struct BlockProofVerifier {
     pub index: BlockVerifier,
-    pub srs: Arc<VerifierSRS>,
+    pub srs: LazyVerifierSRS,
 }
 
 /// Where a load's time went, on the store thread (milliseconds).

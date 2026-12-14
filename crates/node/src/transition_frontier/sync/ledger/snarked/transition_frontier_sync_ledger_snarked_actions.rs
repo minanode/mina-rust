@@ -403,18 +403,29 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierSyncLedgerSnar
                     let ledger = state.transition_frontier.sync.ledger()?.snarked()?;
                     let target = ledger.target();
 
-                    // This is true if there there is a retry address that
-                    // matches the one requested in this action.
+                    // This is true if there is a retry address or a straggler
+                    // tail address eligible for a single hedged duplicate query
+                    // to a different confirmed peer.
                     let check_next_addr = state
                         .transition_frontier
                         .sync
                         .ledger()
                         .and_then(|s| {
-                            let found = s
-                                .snarked()?
+                            let snarked = s.snarked()?;
+                            let is_retry = snarked
                                 .sync_address_retry_iter(time)
                                 .any(|addr| &addr == address);
-                            Some(found)
+                            let is_hedge = !is_retry
+                                && state.p2p.config().limits.fast_sync()
+                                && snarked.peer_confirmed(peer_id)
+                                && snarked
+                                    .fetch_pending()
+                                    .and_then(|p| p.get(address))
+                                    .is_some_and(|q| !q.attempts.contains_key(peer_id))
+                                && snarked
+                                    .sync_address_hedge_iter(time)
+                                    .any(|addr| &addr == address);
+                            Some(is_retry || is_hedge)
                         })
                         .unwrap_or(false);
 

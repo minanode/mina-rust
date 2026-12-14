@@ -193,7 +193,7 @@ fn request(current_slot: Option<u32>) -> PersistLoadRequest {
 fn mainnet_verifier() -> BlockProofVerifier {
     BlockProofVerifier {
         index: BlockVerifier::from_index(block_verifier_index_of("mainnet").unwrap()),
-        srs: mina_snark::get_srs(),
+        srs: mina_snark::get_srs().into(),
     }
 }
 

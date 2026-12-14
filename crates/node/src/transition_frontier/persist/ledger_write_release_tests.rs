@@ -172,6 +172,7 @@ fn completed_apply_forwards_archive_and_proof_flag_and_errors() {
                 pred_block: pred,
                 skip_verification: false,
                 restored: true,
+                body_validated: false,
             },
         );
         let result = BlockApplyResult {
@@ -498,6 +499,7 @@ fn local_ledger_errors_quarantine_frontier_then_resume_only_after_commit() {
                 pred_block: state.transition_frontier.best_chain[0].clone(),
                 skip_verification: false,
                 restored: false,
+                body_validated: false,
             }
         };
         let kind = request.kind();

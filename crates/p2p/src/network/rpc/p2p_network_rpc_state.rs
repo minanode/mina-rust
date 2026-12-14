@@ -36,6 +36,9 @@ pub struct P2pNetworkRpcState {
     pub pending: Option<QueryHeader>,
     #[serde(default)]
     #[ignore_malloc_size_of = "TODO"]
+    pub pending_outgoing: BTreeMap<P2pRpcId, QueryHeader>,
+    #[serde(default)]
+    #[ignore_malloc_size_of = "TODO"]
     pub pending_incoming: BTreeMap<P2pRpcId, PendingIncomingQuery>,
     #[serde_as(as = "Vec<(_, _)>")]
     #[ignore_malloc_size_of = "TODO(vlad)"]
@@ -78,6 +81,7 @@ impl P2pNetworkRpcState {
             last_heartbeat_sent: None,
             last_received: None,
             pending: None,
+            pending_outgoing: BTreeMap::new(),
             pending_incoming: BTreeMap::new(),
             total_stats: BTreeMap::default(),
             is_incoming: false,
@@ -104,6 +108,26 @@ impl P2pNetworkRpcState {
                     .is_some_and(|elapsed| elapsed > INCOMING_HEARTBEAT_TIMEOUT)
             })
     }
+
+    pub(super) fn pending_outgoing_get(&self, id: P2pRpcId) -> Option<&QueryHeader> {
+        self.pending_outgoing
+            .get(&id)
+            .or_else(|| self.pending.as_ref().filter(|q| q.id == id))
+    }
+
+    pub(super) fn pending_outgoing_iter(&self) -> impl Iterator<Item = &QueryHeader> {
+        self.pending_outgoing.values().chain(
+            self.pending
+                .iter()
+                .filter(|q| !self.pending_outgoing.contains_key(&q.id)),
+        )
+    }
+
+    pub(super) fn pending_outgoing_remove(&mut self, id: P2pRpcId) -> Option<QueryHeader> {
+        let from_map = self.pending_outgoing.remove(&id);
+        let from_single = self.pending.take_if(|q| q.id == id);
+        from_map.or(from_single)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, MallocSizeOf)]
@@ -114,7 +138,7 @@ pub enum RpcMessage {
     Response { header: ResponseHeader, bytes: Data },
 }
 
-const HANDSHAKE_ID: P2pRpcId = P2pRpcId::from_le_bytes(*b"RPC\x00\x00\x00\x00\x00");
+pub(super) const HANDSHAKE_ID: P2pRpcId = P2pRpcId::from_le_bytes(*b"RPC\x00\x00\x00\x00\x00");
 
 impl RpcMessage {
     pub fn into_bytes(self) -> Vec<u8> {

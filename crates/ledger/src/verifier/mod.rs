@@ -13,22 +13,41 @@ use mina_p2p_messages::v2::{
     PicklesProofProofsVerified2ReprStableV2, PicklesProofProofsVerifiedMaxStableV2,
 };
 use mina_signer::CompressedPubKey;
-use once_cell::sync::Lazy;
 use poly_commitment::{commitment::CommitmentCurve, ipa::SRS, SRS as _};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 #[derive(Debug, Clone)]
 pub struct Verifier;
 
+/// Lock-free lazy cell for the node's transaction verifier index so concurrent
+/// native startup warming and Rayon verification workers cannot deadlock on
+/// initialization, while ensuring checked ledger work initializes the index
+/// instead of panicking when background warmup is still running.
+pub struct VerifierIndexCell(OnceLock<Arc<VerifierIndex<Fq>>>);
+
+impl std::ops::Deref for VerifierIndexCell {
+    type Target = Arc<VerifierIndex<Fq>>;
+
+    fn deref(&self) -> &Self::Target {
+        if let Some(index) = self.0.get() {
+            return index;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let index: Arc<VerifierIndex<Fq>> = TransactionVerifier::make().into();
+        #[cfg(target_family = "wasm")]
+        let index: Arc<VerifierIndex<Fq>> = TransactionVerifier::get()
+            .expect("verifier index not initialized")
+            .into();
+        let _ = self.0.set(index);
+        self.0.get().expect("verifier index initialized")
+    }
+}
+
 // TODO: Move this into `Verifier` struct above
-pub static VERIFIER_INDEX: Lazy<Arc<VerifierIndex<Fq>>> = Lazy::new(|| {
-    TransactionVerifier::get()
-        .expect("verifier index not initialized")
-        .into()
-});
+pub static VERIFIER_INDEX: VerifierIndexCell = VerifierIndexCell(OnceLock::new());
 
 type SrsCache = Vec<(std::any::TypeId, Box<dyn std::any::Any + Send + Sync>)>;
 

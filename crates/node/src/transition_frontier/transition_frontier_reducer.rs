@@ -74,6 +74,32 @@ impl TransitionFrontierState {
                     PeerBlockFetchError, TransitionFrontierSyncAction as Sync,
                 };
                 match a {
+                    Sync::Init {
+                        best_tip,
+                        root_block,
+                        ..
+                    }
+                    | Sync::BestTipUpdate {
+                        best_tip,
+                        root_block,
+                        ..
+                    } => {
+                        let keep = [
+                            best_tip.staking_epoch_ledger_hash().clone(),
+                            best_tip.next_epoch_ledger_hash().clone(),
+                            root_block.snarked_ledger_hash().clone(),
+                        ];
+                        state.prefetch.retain_snarked_targets(&keep);
+                        if state
+                            .prefetch
+                            .staged_parts_ready
+                            .as_ref()
+                            .is_some_and(|(h, _, _, _)| h != root_block.hash())
+                        {
+                            state.prefetch.staged_parts_ready = None;
+                        }
+                        state.prefetch.prune_dead_validated_bodies();
+                    }
                     Sync::BlocksPeerQueryError {
                         peer_id,
                         rpc_id,
@@ -97,6 +123,42 @@ impl TransitionFrontierState {
                     }
                     Sync::BlocksPeerQuerySuccess { response, .. } => {
                         state.block_local_check_errors.remove(&response.hash);
+                        state.prefetch.mark_body_validated(response);
+                    }
+                    Sync::Ledger(SyncLedger::Snarked(
+                        super::sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedAction::ChildHashesAccepted {
+                            address,
+                            hashes,
+                            ..
+                        },
+                    )) => {
+                        let levels = hashes.len().trailing_zeros() as usize;
+                        let depth = address.length().saturating_add(levels);
+                        let accounts_depth = crate::ledger::LEDGER_DEPTH
+                            - super::sync::ledger::snarked::ACCOUNT_SUBTREE_HEIGHT;
+                        if depth == accounts_depth {
+                            if let Some(ledger_hash) = state
+                                .sync
+                                .ledger()
+                                .and_then(|l| l.snarked())
+                                .map(|s| s.ledger_hash().clone())
+                            {
+                                let (active_hash, active_leaves) =
+                                    &mut state.prefetch.active_snarked_leaf_hashes;
+                                if active_hash.as_ref() != Some(&ledger_hash) {
+                                    *active_hash = Some(ledger_hash);
+                                    active_leaves.clear();
+                                }
+                                let empty = crate::ledger::ledger_empty_hash_at_depth(depth);
+                                for (descendant, hash) in
+                                    address.iter_children(depth).zip(hashes.iter())
+                                {
+                                    if *hash != empty {
+                                        active_leaves.insert(descendant, hash.clone());
+                                    }
+                                }
+                            }
+                        }
                     }
                     Sync::Ledger(SyncLedger::Staged(staged)) => {
                         // Read before the sync reducer moves on: who sent the
@@ -120,11 +182,52 @@ impl TransitionFrontierState {
                     }
                     _ => {}
                 }
+                let mut adoption = super::PrefetchedSyncAdoption::default();
+                match a {
+                    Sync::BlocksPending => {
+                        adoption.blocks_ready = std::mem::take(&mut state.prefetch.blocks_ready);
+                        adoption.blocks_in_flight =
+                            std::mem::take(&mut state.prefetch.blocks_in_flight);
+                    }
+                    Sync::Ledger(SyncLedger::Staged(Staged::PartsFetchPending)) => {
+                        if let Some(target_block_hash) = state
+                            .sync
+                            .ledger()
+                            .and_then(|l| l.snarked())
+                            .and_then(|s| s.target().staged.as_ref())
+                            .map(|st| st.block_hash.clone())
+                        {
+                            if state
+                                .prefetch
+                                .staged_parts_ready
+                                .as_ref()
+                                .is_some_and(|(h, _, _, _)| h == &target_block_hash)
+                            {
+                                if let Some((_, peer_id, parts, prevalidated)) =
+                                    state.prefetch.staged_parts_ready.take()
+                                {
+                                    adoption.staged_parts_ready =
+                                        Some((peer_id, parts, prevalidated));
+                                }
+                            } else if state
+                                .prefetch
+                                .staged_parts_in_flight
+                                .as_ref()
+                                .is_some_and(|f| f.block_hash == target_block_hash)
+                            {
+                                adoption.staged_parts_in_flight =
+                                    state.prefetch.staged_parts_in_flight.take();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 let best_chain = state.best_chain.clone();
                 super::sync::TransitionFrontierSyncState::reducer(
                     mina_core::Substate::from_compatible_substate(state_context),
                     meta.with_action(a),
                     &best_chain,
+                    adoption,
                 );
             }
             TransitionFrontierAction::Persist(a) => {
@@ -192,6 +295,7 @@ impl TransitionFrontierState {
                     recovery.recovered_at.get_or_insert(meta.time());
                 }
                 state.sync = TransitionFrontierSyncState::Synced { time: meta.time() };
+                state.prefetch.reset();
             }
             TransitionFrontierAction::LedgerRecovery { block_hash, error } => {
                 let attempts = state
@@ -209,6 +313,7 @@ impl TransitionFrontierState {
                 state.root_history = Default::default();
                 state.needed_protocol_states.clear();
                 state.sync = TransitionFrontierSyncState::Idle;
+                state.prefetch.reset();
                 let dispatcher = state_context.into_dispatcher();
                 dispatcher.push(crate::BlockProducerAction::LedgerRecoveryAbort);
             }
@@ -221,6 +326,7 @@ impl TransitionFrontierState {
                     SyncError::RestoredBlockApplyFailed(..) => {}
                 }
                 state.sync = TransitionFrontierSyncState::Synced { time: meta.time() };
+                state.prefetch.reset();
             }
             TransitionFrontierAction::GenesisLedgersLoadInit => {
                 let Some(config) = state.config.genesis_ledgers_deferred.clone() else {
@@ -242,6 +348,782 @@ impl TransitionFrontierState {
                     error: error.clone(),
                 };
             }
+            TransitionFrontierAction::PrefetchPoll => {
+                // Prune any stale or dead-peer in-flight prefetch tracking.
+                let now = meta.time();
+                let global = state_context.unsafe_get_state();
+                let stale_staged = global
+                    .transition_frontier
+                    .prefetch
+                    .staged_parts_in_flight
+                    .as_ref()
+                    .is_some_and(|f| {
+                        let root_changed = global
+                            .transition_frontier
+                            .sync
+                            .root_block()
+                            .is_none_or(|r| r.hash() != &f.block_hash);
+                        let rpc_dead = global
+                            .p2p
+                            .get_ready_peer(&f.peer_id)
+                            .is_none_or(|p| !p.channels.is_rpc_unanswered(f.rpc_id));
+                        root_changed || rpc_dead
+                    });
+                let stale_blocks: Vec<mina_p2p_messages::v2::StateHash> = global
+                    .transition_frontier
+                    .prefetch
+                    .blocks_in_flight
+                    .iter()
+                    .filter(|(_, (peer_id, rpc_id, sent))| {
+                        let too_old = now
+                            .checked_sub(*sent)
+                            .is_some_and(|d| d >= std::time::Duration::from_secs(8));
+                        let rpc_dead = global
+                            .p2p
+                            .get_ready_peer(peer_id)
+                            .is_none_or(|p| !p.channels.is_rpc_unanswered(*rpc_id));
+                        too_old || rpc_dead
+                    })
+                    .map(|(h, _)| h.clone())
+                    .collect();
+                let stale_snarked: Vec<(crate::p2p::PeerId, crate::p2p::channels::rpc::P2pRpcId)> =
+                    global
+                        .transition_frontier
+                        .prefetch
+                        .snarked
+                        .values()
+                        .flat_map(|pf| {
+                            let na = pf
+                                .num_accounts_in_flight
+                                .iter()
+                                .map(|(p, (id, sent))| (*p, *id, *sent));
+                            let hi = pf
+                                .hash_in_flight
+                                .values()
+                                .map(|(_, p, id, sent)| (*p, *id, *sent));
+                            let ai = pf
+                                .acct_in_flight
+                                .values()
+                                .map(|(_, p, id, sent)| (*p, *id, *sent));
+                            na.chain(hi).chain(ai)
+                        })
+                        .filter(|(peer_id, rpc_id, sent)| {
+                            let too_old = now
+                                .checked_sub(*sent)
+                                .is_some_and(|d| d >= std::time::Duration::from_secs(4));
+                            let rpc_dead = global
+                                .p2p
+                                .get_ready_peer(peer_id)
+                                .is_none_or(|p| !p.channels.is_rpc_unanswered(*rpc_id));
+                            too_old || rpc_dead
+                        })
+                        .map(|(p, id, _)| (p, id))
+                        .collect();
+                if let Ok(state) = state_context.get_substate_mut() {
+                    state.prefetch.last_poll_at = Some(now);
+                    if stale_staged {
+                        state.prefetch.staged_parts_in_flight = None;
+                    }
+                    for h in stale_blocks {
+                        state.prefetch.blocks_in_flight.remove(&h);
+                    }
+                    for (peer_id, rpc_id) in stale_snarked {
+                        fail_snarked_prefetch_rpc(&mut state.prefetch, peer_id, rpc_id, now);
+                    }
+                    // Evict any snarked prefetch target no longer upcoming (or
+                    // awaiting NumAccounts adoption) for the current sync state.
+                    let keep_snarked = snarked_prefetch_keep_hashes(&state.sync);
+                    state.prefetch.retain_snarked_targets(&keep_snarked);
+                    state.prefetch.prune_dead_validated_bodies();
+                    // Seed dirty ChildAccounts queue for the immediate upcoming
+                    // snarked ledger once its ChildHashes prefetch completes and
+                    // we have the active ledger's verified leaf hashes.
+                    let seed_target = match &state.sync {
+                        TransitionFrontierSyncState::StakingLedgerPending(sub) => {
+                            let active = sub.ledger.snarked().map(|s| s.ledger_hash());
+                            let next = sub.best_tip.next_epoch_ledger_hash();
+                            let root = sub.root_block.snarked_ledger_hash();
+                            if active.is_some_and(|a| a != next) {
+                                Some((active.unwrap().clone(), next.clone()))
+                            } else if active.is_some_and(|a| a != root) {
+                                Some((active.unwrap().clone(), root.clone()))
+                            } else {
+                                None
+                            }
+                        }
+                        TransitionFrontierSyncState::NextEpochLedgerPending(sub) => {
+                            let active = sub.ledger.snarked().map(|s| s.ledger_hash());
+                            let root = sub.root_block.snarked_ledger_hash();
+                            if active.is_some_and(|a| a != root) {
+                                Some((active.unwrap().clone(), root.clone()))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((active_hash, next_hash)) = seed_target {
+                        let parent_ready = state.prefetch.active_snarked_leaf_hashes.0.as_ref()
+                            == Some(&active_hash)
+                            && !state.prefetch.active_snarked_leaf_hashes.1.is_empty()
+                            // With only some of the active ledger's hashes
+                            // in, subtrees the two ledgers share look dirty.
+                            && state
+                                .sync
+                                .ledger()
+                                .and_then(|l| l.snarked())
+                                .is_some_and(|s| s.account_subtree_hashes_complete());
+                        if parent_ready {
+                            let need_seed = state
+                                .prefetch
+                                .snarked
+                                .get(&next_hash)
+                                .is_some_and(|pf| pf.hashes_complete && !pf.acct_queue_seeded);
+                            if need_seed {
+                                let parent_leaves = &state.prefetch.active_snarked_leaf_hashes.1;
+                                if let Some(pf) = state.prefetch.snarked.get_mut(&next_hash) {
+                                    for (addr, expected) in &pf.leaf_hashes {
+                                        if parent_leaves.get(addr) != Some(expected) {
+                                            pf.acct_queue.insert(addr.clone(), expected.clone());
+                                        }
+                                    }
+                                    pf.acct_queue_seeded = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TransitionFrontierAction::PrefetchStagedPartsPending {
+                block_hash,
+                peer_id,
+                rpc_id,
+            } => {
+                state
+                    .prefetch
+                    .staged_asked_early(*peer_id, block_hash.clone(), meta.time());
+                state.prefetch.staged_parts_in_flight = Some(super::PrefetchedStagedInFlight {
+                    block_hash: block_hash.clone(),
+                    peer_id: *peer_id,
+                    rpc_id: *rpc_id,
+                    time: meta.time(),
+                });
+            }
+            TransitionFrontierAction::PrefetchStagedPartsSuccess {
+                peer_id,
+                rpc_id,
+                parts,
+            } => {
+                if let Some(in_flight) = state
+                    .prefetch
+                    .staged_parts_in_flight
+                    .take_if(|f| f.peer_id == *peer_id && f.rpc_id == *rpc_id)
+                {
+                    let prevalidated = if mina_core::thread::is_rayon_pool_ready() {
+                        state
+                            .sync
+                            .root_block()
+                            .filter(|r| r.hash() == &in_flight.block_hash)
+                            .map(|r| {
+                                let expected_hash = r.staged_ledger_hashes().clone();
+                                let cell: super::PrevalidatedStagedPartsCell =
+                                    std::sync::Arc::new(std::sync::OnceLock::new());
+                                let parts_bg = parts.clone();
+                                let expected_bg = expected_hash.clone();
+                                let cell_bg = cell.clone();
+                                rayon::spawn(move || {
+                                    let res = super::sync::ledger::staged::StagedLedgerAuxAndPendingCoinbasesValidated::check(
+                                        &parts_bg,
+                                        &expected_bg,
+                                    )
+                                    .map(std::sync::Arc::new);
+                                    let _ = cell_bg.set(res);
+                                });
+                                (expected_hash, cell)
+                            })
+                    } else {
+                        None
+                    };
+                    state.prefetch.staged_parts_ready =
+                        Some((in_flight.block_hash, *peer_id, parts.clone(), prevalidated));
+                }
+            }
+            TransitionFrontierAction::PrefetchStagedPartsError { peer_id, rpc_id } => {
+                state
+                    .prefetch
+                    .staged_parts_in_flight
+                    .take_if(|f| f.peer_id == *peer_id && f.rpc_id == *rpc_id);
+            }
+            TransitionFrontierAction::PrefetchBlockPending {
+                block_hash,
+                peer_id,
+                rpc_id,
+            } => {
+                state
+                    .prefetch
+                    .blocks_in_flight
+                    .insert(block_hash.clone(), (*peer_id, *rpc_id, meta.time()));
+                state
+                    .prefetch
+                    .block_peer_last_sent
+                    .insert(*peer_id, meta.time());
+            }
+            TransitionFrontierAction::PrefetchBlockSuccess {
+                peer_id,
+                rpc_id,
+                block,
+            } => {
+                let matched = matches!(
+                    state.prefetch.blocks_in_flight.get(&block.hash),
+                    Some((p, id, _)) if *p == *peer_id && *id == *rpc_id
+                );
+                state
+                    .prefetch
+                    .blocks_in_flight
+                    .retain(|_, (p, id, _)| !(*p == *peer_id && *id == *rpc_id));
+                if !matched || state.prefetch.blocks_ready.len() >= super::MAX_PREFETCH_BLOCKS_READY
+                {
+                    return;
+                }
+                state.prefetch.mark_body_validated(block);
+                state
+                    .prefetch
+                    .blocks_ready
+                    .insert(block.hash.clone(), block.clone());
+            }
+            TransitionFrontierAction::PrefetchBlockError { peer_id, rpc_id } => {
+                state
+                    .prefetch
+                    .blocks_in_flight
+                    .retain(|_, (p, id, _)| !(*p == *peer_id && *id == *rpc_id));
+                state.block_peer_query_failed(*peer_id, meta.time());
+            }
+            TransitionFrontierAction::PrefetchSnarkedPending {
+                ledger_hash,
+                address,
+                expected_hash,
+                peer_id,
+                rpc_id,
+            } => {
+                if !snarked_prefetch_keep_hashes(&state.sync).contains(ledger_hash) {
+                    return;
+                }
+                let pf = state
+                    .prefetch
+                    .snarked
+                    .entry(ledger_hash.clone())
+                    .or_default();
+                let accounts_depth = crate::ledger::LEDGER_DEPTH
+                    - super::sync::ledger::snarked::ACCOUNT_SUBTREE_HEIGHT;
+                match address {
+                    None => {
+                        pf.num_accounts_in_flight
+                            .insert(*peer_id, (*rpc_id, meta.time()));
+                    }
+                    Some(addr) if addr.length() < accounts_depth => {
+                        pf.hash_queue.remove(addr);
+                        pf.hash_in_flight.insert(
+                            addr.clone(),
+                            (expected_hash.clone(), *peer_id, *rpc_id, meta.time()),
+                        );
+                    }
+                    Some(addr) => {
+                        pf.acct_queue.remove(addr);
+                        pf.acct_in_flight.insert(
+                            addr.clone(),
+                            (expected_hash.clone(), *peer_id, *rpc_id, meta.time()),
+                        );
+                    }
+                }
+                state
+                    .prefetch
+                    .snarked_rpc_index
+                    .insert((*peer_id, *rpc_id), (ledger_hash.clone(), address.clone()));
+            }
+            TransitionFrontierAction::PrefetchSnarkedSuccess {
+                peer_id,
+                rpc_id,
+                response,
+            } => {
+                let Some((ledger_hash, addr_opt)) = state
+                    .prefetch
+                    .snarked_rpc_index
+                    .remove(&(*peer_id, *rpc_id))
+                else {
+                    return;
+                };
+                let Some(pf) = state.prefetch.snarked.get_mut(&ledger_hash) else {
+                    return;
+                };
+                let accounts_depth = crate::ledger::LEDGER_DEPTH
+                    - super::sync::ledger::snarked::ACCOUNT_SUBTREE_HEIGHT;
+                match (addr_opt, response) {
+                    (
+                        None,
+                        super::sync::ledger::snarked::PeerLedgerQueryResponse::NumAccounts(
+                            num_accounts,
+                            contents_hash,
+                        ),
+                    ) => {
+                        pf.num_accounts_in_flight.remove(peer_id);
+                        let valid = crate::ledger::complete_num_accounts_tree_with_empties(
+                            contents_hash,
+                            *num_accounts,
+                        )
+                        .is_ok_and(|actual| actual == ledger_hash);
+                        if valid {
+                            pf.confirmed_peers.insert(*peer_id);
+                            if pf.num_accounts.is_none() {
+                                pf.num_accounts = Some((*num_accounts, contents_hash.clone()));
+                                if *num_accounts == 0 {
+                                    pf.hashes_complete = true;
+                                } else {
+                                    let first_addr = crate::ledger::LedgerAddress::first(
+                                        crate::ledger::LEDGER_DEPTH.saturating_sub(
+                                            crate::ledger::tree_height_for_num_accounts(
+                                                *num_accounts,
+                                            ),
+                                        ),
+                                    );
+                                    if super::sync::ledger::snarked::child_hashes_query_depth(
+                                        first_addr.length(),
+                                    )
+                                    .is_some()
+                                    {
+                                        pf.hash_queue.insert(first_addr, contents_hash.clone());
+                                    } else {
+                                        pf.leaf_hashes.insert(first_addr, contents_hash.clone());
+                                        pf.hashes_complete = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            pf.failed_peers.insert(*peer_id, meta.time());
+                        }
+                    }
+                    (
+                        Some(addr),
+                        super::sync::ledger::snarked::PeerLedgerQueryResponse::ChildHashes(hashes),
+                    ) => {
+                        let Some((expected_hash, _, _, _)) = pf.hash_in_flight.remove(&addr) else {
+                            if let Some((expected, _, _, _)) = pf.acct_in_flight.remove(&addr) {
+                                pf.acct_queue.insert(addr, expected);
+                                pf.failed_peers.insert(*peer_id, meta.time());
+                            }
+                            return;
+                        };
+                        let levels = hashes.len().trailing_zeros() as usize;
+                        let max_levels =
+                            super::sync::ledger::snarked::child_hashes_query_depth(addr.length())
+                                .unwrap_or(0);
+                        let verified = hashes.len().is_power_of_two()
+                            && levels > 0
+                            && levels <= max_levels
+                            && hashes
+                                .iter()
+                                .map(|h| h.to_field())
+                                .collect::<Result<Vec<_>, _>>()
+                                .ok()
+                                .zip(expected_hash.to_field().ok())
+                                .is_some_and(|(fps, parent_fp)| {
+                                    crate::ledger::hash_subtree_at_depth(addr.length(), fps)
+                                        == Some(parent_fp)
+                                });
+                        if verified {
+                            pf.confirmed_peers.insert(*peer_id);
+                            let depth = addr.length() + levels;
+                            let empty = crate::ledger::ledger_empty_hash_at_depth(depth);
+                            for (descendant, h) in addr.iter_children(depth).zip(hashes.iter()) {
+                                if *h == empty {
+                                    continue;
+                                }
+                                if descendant.length() < accounts_depth {
+                                    pf.hash_queue.insert(descendant, h.clone());
+                                } else {
+                                    pf.leaf_hashes.insert(descendant, h.clone());
+                                }
+                            }
+                            pf.child_hashes_ready.insert(addr, hashes.clone());
+                            if pf.num_accounts.is_some()
+                                && pf.hash_queue.is_empty()
+                                && pf.hash_in_flight.is_empty()
+                            {
+                                pf.hashes_complete = true;
+                            }
+                        } else {
+                            pf.hash_queue.insert(addr, expected_hash);
+                            pf.failed_peers.insert(*peer_id, meta.time());
+                        }
+                    }
+                    (
+                        Some(addr),
+                        super::sync::ledger::snarked::PeerLedgerQueryResponse::ChildAccounts(
+                            accounts,
+                        ),
+                    ) => {
+                        let Some((expected_hash, _, _, _)) = pf.acct_in_flight.remove(&addr) else {
+                            if let Some((expected, _, _, _)) = pf.hash_in_flight.remove(&addr) {
+                                pf.hash_queue.insert(addr, expected);
+                                pf.failed_peers.insert(*peer_id, meta.time());
+                            }
+                            return;
+                        };
+                        if let Err(true) = pf.try_insert_acct_ready(
+                            addr,
+                            expected_hash,
+                            *peer_id,
+                            accounts.clone(),
+                            meta.time(),
+                        ) {
+                            let dispatcher = state_context.into_dispatcher();
+                            dispatcher.push(
+                                crate::p2p::channels::rpc::P2pChannelsRpcAction::SyncAnswerRejected {
+                                    peer_id: *peer_id,
+                                },
+                            );
+                        }
+                    }
+                    (addr_opt, _) => {
+                        if let Some(addr) = addr_opt {
+                            if let Some((expected, _, _, _)) = pf.hash_in_flight.remove(&addr) {
+                                pf.hash_queue.insert(addr, expected);
+                            } else if let Some((expected, _, _, _)) =
+                                pf.acct_in_flight.remove(&addr)
+                            {
+                                pf.acct_queue.insert(addr, expected);
+                            }
+                        } else {
+                            pf.num_accounts_in_flight.remove(peer_id);
+                        }
+                        pf.failed_peers.insert(*peer_id, meta.time());
+                    }
+                }
+            }
+            TransitionFrontierAction::PrefetchSnarkedError { peer_id, rpc_id } => {
+                fail_snarked_prefetch_rpc(&mut state.prefetch, *peer_id, *rpc_id, meta.time());
+            }
+            TransitionFrontierAction::PrefetchSnarkedAdopt {
+                ledger_hash,
+                num_accounts,
+                contents_hash,
+                dirty_leaves,
+            } => {
+                let Some(mut pf) = state.prefetch.snarked.remove(ledger_hash) else {
+                    return;
+                };
+                // Remove reverse index entries for this ledger (adopted in-flight RPCs
+                // now belong to the active snarked sync state).
+                state
+                    .prefetch
+                    .snarked_rpc_index
+                    .retain(|_, (h, _)| h != ledger_hash);
+                // Record verified leaf hashes of the newly active ledger so the
+                // following ledger can compute its exact dirty diff during tail overlap.
+                state.prefetch.active_snarked_leaf_hashes =
+                    (Some(ledger_hash.clone()), pf.leaf_hashes);
+
+                let global = state_context.unsafe_get_state();
+                let live_in_flight: std::collections::BTreeMap<_, _> = pf
+                    .acct_in_flight
+                    .into_iter()
+                    .filter(|(_, (_, peer_id, rpc_id, _))| {
+                        global
+                            .p2p
+                            .get_ready_peer(peer_id)
+                            .is_some_and(|p| p.channels.is_rpc_unanswered(*rpc_id))
+                    })
+                    .collect();
+
+                let Ok(state) = state_context.get_substate_mut() else {
+                    return;
+                };
+                let Some(snarked) = state.sync.ledger_mut().and_then(|l| l.snarked_mut()) else {
+                    return;
+                };
+                let super::sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedState::NumAccountsPending {
+                    target,
+                    ..
+                } = snarked
+                else {
+                    return;
+                };
+                let target = target.clone();
+                let (queue, pending_addresses, ready_accounts) = adopt_prefetched_dirty_leaves(
+                    dirty_leaves,
+                    &mut pf.acct_ready,
+                    &live_in_flight,
+                    meta.time(),
+                    super::sync::ledger::snarked::MAX_PENDING_SNARKED_ADDRESSES,
+                );
+
+                let synced_hashes_count = dirty_leaves.len() as u64;
+                let done = queue.is_empty() && pending_addresses.is_empty();
+                let _ = contents_hash;
+                *snarked = super::sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedState::MerkleTreeSyncPending {
+                    time: meta.time(),
+                    target,
+                    total_accounts_expected: *num_accounts,
+                    synced_accounts_count: 0,
+                    synced_hashes_count,
+                    queue,
+                    pending_addresses,
+                    unavailable_peers: Default::default(),
+                    peer_query_errors: Default::default(),
+                    confirmed_peers: pf.confirmed_peers,
+                };
+
+                let dispatcher = state_context.into_dispatcher();
+                for (address, sender, accounts) in ready_accounts {
+                    dispatcher.push(
+                        super::sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsReceived {
+                            address,
+                            accounts,
+                            sender,
+                        },
+                    );
+                }
+                if done {
+                    dispatcher.push(
+                        super::sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedAction::MerkleTreeSyncSuccess,
+                    );
+                } else {
+                    dispatcher.push(
+                        super::sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedAction::PeersQuery,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn fail_snarked_prefetch_rpc(
+    prefetch: &mut super::TransitionFrontierPrefetchState,
+    peer_id: crate::p2p::PeerId,
+    rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+    now: redux::Timestamp,
+) {
+    let Some((ledger_hash, addr_opt)) = prefetch.snarked_rpc_index.remove(&(peer_id, rpc_id))
+    else {
+        return;
+    };
+    let Some(pf) = prefetch.snarked.get_mut(&ledger_hash) else {
+        return;
+    };
+    match addr_opt {
+        None => {
+            pf.num_accounts_in_flight.remove(&peer_id);
+        }
+        Some(addr) => {
+            if let Some((expected, _, _, _)) = pf.hash_in_flight.remove(&addr) {
+                pf.hash_queue.insert(addr, expected);
+            } else if let Some((expected, _, _, _)) = pf.acct_in_flight.remove(&addr) {
+                pf.acct_queue.insert(addr, expected);
+            }
+        }
+    }
+    pf.failed_peers.insert(peer_id, now);
+}
+
+fn snarked_prefetch_keep_hashes(
+    sync: &TransitionFrontierSyncState,
+) -> Vec<mina_p2p_messages::v2::LedgerHash> {
+    use super::sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedState;
+
+    let mut keep = Vec::new();
+    let push_unique = |list: &mut Vec<mina_p2p_messages::v2::LedgerHash>,
+                       hash: &mina_p2p_messages::v2::LedgerHash| {
+        if !list.contains(hash) {
+            list.push(hash.clone());
+        }
+    };
+    match sync {
+        TransitionFrontierSyncState::StakingLedgerPending(sub) => {
+            if let Some(snarked) = sub.ledger.snarked() {
+                if matches!(
+                    snarked,
+                    TransitionFrontierSyncLedgerSnarkedState::NumAccountsPending { .. }
+                ) {
+                    push_unique(&mut keep, snarked.ledger_hash());
+                }
+            }
+            push_unique(&mut keep, sub.best_tip.next_epoch_ledger_hash());
+            push_unique(&mut keep, sub.root_block.snarked_ledger_hash());
+        }
+        TransitionFrontierSyncState::NextEpochLedgerPending(sub) => {
+            if let Some(snarked) = sub.ledger.snarked() {
+                if matches!(
+                    snarked,
+                    TransitionFrontierSyncLedgerSnarkedState::NumAccountsPending { .. }
+                ) {
+                    push_unique(&mut keep, snarked.ledger_hash());
+                }
+            }
+            push_unique(&mut keep, sub.root_block.snarked_ledger_hash());
+        }
+        TransitionFrontierSyncState::RootLedgerPending(sub) => {
+            if let Some(snarked) = sub.ledger.snarked() {
+                if matches!(
+                    snarked,
+                    TransitionFrontierSyncLedgerSnarkedState::NumAccountsPending { .. }
+                ) {
+                    push_unique(&mut keep, snarked.ledger_hash());
+                }
+            }
+        }
+        _ => {}
+    }
+    keep
+}
+
+#[allow(clippy::type_complexity)]
+fn adopt_prefetched_dirty_leaves(
+    dirty_leaves: &[(
+        crate::ledger::LedgerAddress,
+        mina_p2p_messages::v2::LedgerHash,
+    )],
+    acct_ready: &mut std::collections::BTreeMap<
+        crate::ledger::LedgerAddress,
+        (
+            mina_p2p_messages::v2::LedgerHash,
+            crate::p2p::PeerId,
+            Vec<mina_p2p_messages::v2::MinaBaseAccountBinableArgStableV2>,
+        ),
+    >,
+    live_in_flight: &std::collections::BTreeMap<
+        crate::ledger::LedgerAddress,
+        (
+            mina_p2p_messages::v2::LedgerHash,
+            crate::p2p::PeerId,
+            crate::p2p::channels::rpc::P2pRpcId,
+            redux::Timestamp,
+        ),
+    >,
+    now: redux::Timestamp,
+    max_pending: usize,
+) -> (
+    std::collections::BTreeMap<crate::ledger::LedgerAddress, mina_p2p_messages::v2::LedgerHash>,
+    std::collections::BTreeMap<
+        crate::ledger::LedgerAddress,
+        super::sync::ledger::snarked::LedgerAddressQueryPending,
+    >,
+    Vec<(
+        crate::ledger::LedgerAddress,
+        crate::p2p::PeerId,
+        Vec<mina_p2p_messages::v2::MinaBaseAccountBinableArgStableV2>,
+    )>,
+) {
+    let mut queue = std::collections::BTreeMap::new();
+    let mut pending_addresses = std::collections::BTreeMap::new();
+    let mut ready_accounts = Vec::new();
+    let mut deferred_ready = Vec::new();
+
+    // First keep already-live wire RPCs up to `max_pending`, then fill
+    // remaining capacity with cached ready batches so adoption never exceeds
+    // the scheduler's pending-address cap. Any excess goes to `queue` and
+    // drains as completions arrive.
+    for (addr, expected_hash) in dirty_leaves {
+        if pending_addresses.len() < max_pending {
+            if let Some((h, peer_id, rpc_id, sent_time)) = live_in_flight.get(addr) {
+                if h == expected_hash {
+                    let mut attempts = std::collections::BTreeMap::new();
+                    attempts.insert(
+                        *peer_id,
+                        super::sync::ledger::snarked::PeerRpcState::Pending {
+                            time: *sent_time,
+                            rpc_id: *rpc_id,
+                        },
+                    );
+                    pending_addresses.insert(
+                        addr.clone(),
+                        super::sync::ledger::snarked::LedgerAddressQueryPending {
+                            time: *sent_time,
+                            expected_hash: expected_hash.clone(),
+                            attempts,
+                        },
+                    );
+                    continue;
+                }
+            }
+        }
+        if let Some((h, sender, accounts)) = acct_ready.remove(addr) {
+            if &h == expected_hash {
+                deferred_ready.push((addr.clone(), expected_hash.clone(), sender, accounts));
+                continue;
+            }
+        }
+        queue.insert(addr.clone(), expected_hash.clone());
+    }
+
+    for (addr, expected_hash, sender, accounts) in deferred_ready {
+        if pending_addresses.len() < max_pending {
+            let mut attempts = std::collections::BTreeMap::new();
+            attempts.insert(
+                sender,
+                super::sync::ledger::snarked::PeerRpcState::Success {
+                    time: now,
+                    rpc_id: 0,
+                },
+            );
+            pending_addresses.insert(
+                addr.clone(),
+                super::sync::ledger::snarked::LedgerAddressQueryPending {
+                    time: now,
+                    expected_hash,
+                    attempts,
+                },
+            );
+            ready_accounts.push((addr, sender, accounts));
+        } else {
+            queue.insert(addr, expected_hash);
+        }
+    }
+
+    (queue, pending_addresses, ready_accounts)
+}
+
+#[cfg(test)]
+mod prefetch_adopt_tests {
+    use super::*;
+    use crate::transition_frontier::sync::ledger::snarked::{
+        ACCOUNT_SUBTREE_HEIGHT, MAX_PENDING_SNARKED_ADDRESSES,
+    };
+
+    #[test]
+    fn prefetch_adoption_caps_pending_addresses_and_queues_excess() {
+        let depth = crate::ledger::LEDGER_DEPTH - ACCOUNT_SUBTREE_HEIGHT;
+        let peer_a = crate::p2p::PeerId::from_bytes([1u8; 32]);
+        let peer_b = crate::p2p::PeerId::from_bytes([2u8; 32]);
+        let expected = mina_p2p_messages::v2::LedgerHash::zero();
+        let now = redux::Timestamp::ZERO + std::time::Duration::from_secs(10);
+
+        let mut dirty_leaves = Vec::new();
+        let mut acct_ready = std::collections::BTreeMap::new();
+        let mut live_in_flight = std::collections::BTreeMap::new();
+
+        for i in 0..400u64 {
+            let addr = crate::ledger::LedgerAddress::from_index(ledger::AccountIndex(i), depth);
+            dirty_leaves.push((addr.clone(), expected.clone()));
+            if i < 50 {
+                live_in_flight.insert(addr, (expected.clone(), peer_a, i + 1, now));
+            } else if i < 350 {
+                acct_ready.insert(addr, (expected.clone(), peer_b, Vec::new()));
+            }
+        }
+
+        let (queue, pending, ready) = adopt_prefetched_dirty_leaves(
+            &dirty_leaves,
+            &mut acct_ready,
+            &live_in_flight,
+            now,
+            MAX_PENDING_SNARKED_ADDRESSES,
+        );
+
+        assert_eq!(pending.len(), MAX_PENDING_SNARKED_ADDRESSES);
+        assert_eq!(ready.len(), MAX_PENDING_SNARKED_ADDRESSES - 50);
+        assert_eq!(queue.len(), 400 - MAX_PENDING_SNARKED_ADDRESSES);
+        // Every address in `dirty_leaves` is accounted for in either `pending` or `queue`.
+        for (addr, _) in &dirty_leaves {
+            assert!(pending.contains_key(addr) ^ queue.contains_key(addr));
         }
     }
 }

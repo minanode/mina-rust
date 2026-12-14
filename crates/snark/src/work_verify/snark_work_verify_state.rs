@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 
 use mina_core::{
@@ -7,19 +5,19 @@ use mina_core::{
     snark::{Snark, SnarkJobId},
 };
 
-use crate::{TransactionVerifier, VerifierSRS};
+use crate::{LazyVerifierSRS, TransactionVerifier};
 
 use super::{SnarkWorkVerifyError, SnarkWorkVerifyId, SnarkWorkVerifyIdType};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SnarkWorkVerifyState {
     pub verifier_index: TransactionVerifier,
-    pub verifier_srs: Arc<VerifierSRS>,
+    pub verifier_srs: LazyVerifierSRS,
     pub jobs: PendingRequests<SnarkWorkVerifyIdType, SnarkWorkVerifyStatus>,
 }
 
 impl SnarkWorkVerifyState {
-    pub fn new(verifier_index: TransactionVerifier, verifier_srs: Arc<VerifierSRS>) -> Self {
+    pub fn new(verifier_index: TransactionVerifier, verifier_srs: LazyVerifierSRS) -> Self {
         Self {
             verifier_index,
             verifier_srs,

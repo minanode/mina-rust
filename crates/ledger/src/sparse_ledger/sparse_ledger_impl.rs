@@ -37,8 +37,41 @@ impl SparseLedgerImpl<AccountId, Account> {
         }
     }
 
-    pub fn of_ledger_subset_exn(oledger: Mask, keys: &[AccountId]) -> Self {
+    pub fn of_ledger_subset_exn(mut oledger: Mask, keys: &[AccountId]) -> Self {
         use crate::GetOrCreated::{Added, Existed};
+
+        // Fast path: when every referenced account already exists in `oledger`,
+        // we never mutate the ledger and can skip cloning the mask.
+        let mut resolved_addrs: Vec<Option<Address>> = Vec::with_capacity(keys.len());
+        let mut all_exist = true;
+        for key in keys {
+            let addr = BaseLedger::location_of_account(&oledger, key);
+            if addr.is_none() {
+                all_exist = false;
+            }
+            resolved_addrs.push(addr);
+        }
+
+        if all_exist {
+            let mut sparse = Self::create(
+                oledger.depth() as usize,
+                BaseLedger::merkle_root(&mut oledger),
+            );
+            for (key, addr) in keys.iter().zip(resolved_addrs.into_iter()) {
+                let addr = addr.unwrap();
+                let account = *BaseLedger::get(&oledger, addr.clone()).unwrap();
+                let merkle_path = oledger.merkle_path(addr.clone());
+                let ancestor_hashes = ancestor_hashes(&mut oledger, &addr);
+                sparse.add_path_with_ancestor_hashes(
+                    &merkle_path,
+                    &ancestor_hashes,
+                    key.clone(),
+                    account,
+                );
+            }
+            assert_eq!(BaseLedger::merkle_root(&mut oledger), sparse.merkle_root());
+            return sparse;
+        }
 
         let mut ledger = oledger.copy();
         let mut sparse = Self::create(

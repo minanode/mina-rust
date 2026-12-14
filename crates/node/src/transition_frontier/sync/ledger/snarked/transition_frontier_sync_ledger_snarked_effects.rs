@@ -19,7 +19,143 @@ impl TransitionFrontierSyncLedgerSnarkedAction {
         S: redux::Service + TransitionFrontierSyncLedgerSnarkedService,
     {
         match self {
-            TransitionFrontierSyncLedgerSnarkedAction::Pending => {}
+            TransitionFrontierSyncLedgerSnarkedAction::Pending => {
+                let prefetched = store
+                    .state()
+                    .transition_frontier
+                    .sync
+                    .ledger()
+                    .and_then(|l| l.snarked())
+                    .and_then(|s| {
+                        let hash = s.ledger_hash().clone();
+                        let pf = store
+                            .state()
+                            .transition_frontier
+                            .prefetch
+                            .snarked
+                            .get(&hash)?;
+                        if !pf.hashes_complete {
+                            return None;
+                        }
+                        let (num_accounts, contents_hash) = pf.num_accounts.clone()?;
+                        Some((
+                            hash,
+                            num_accounts,
+                            contents_hash,
+                            pf.child_hashes_ready.clone(),
+                        ))
+                    });
+
+                if let Some((target_hash, num_accounts, contents_hash, child_hashes_ready)) =
+                    prefetched
+                {
+                    let mut suffix_ok = true;
+                    let first_addr = LedgerAddress::first(
+                        LEDGER_DEPTH.saturating_sub(tree_height_for_num_accounts(num_accounts)),
+                    );
+                    if num_accounts == 0 {
+                        let root = LedgerAddress::root();
+                        let empty_root = ledger_empty_hash_at_depth(0);
+                        let empty_contents = ledger_empty_hash_at_depth(first_addr.length());
+                        if contents_hash != empty_contents
+                            || target_hash != empty_root
+                            || store
+                                .service
+                                .accounts_set(target_hash.clone(), &root, &empty_root, vec![])
+                                .as_ref()
+                                != Ok(&empty_root)
+                        {
+                            suffix_ok = false;
+                        }
+                    } else {
+                        let mut cur = first_addr.clone();
+                        while let Some(parent) = cur.parent() {
+                            let right = parent.child_right();
+                            let empty = ledger_empty_hash_at_depth(right.length());
+                            if store
+                                .service
+                                .accounts_set(target_hash.clone(), &right, &empty, vec![])
+                                .as_ref()
+                                != Ok(&empty)
+                            {
+                                suffix_ok = false;
+                                break;
+                            }
+                            cur = parent;
+                        }
+                    }
+
+                    if suffix_ok {
+                        let mut dirty_leaves = Vec::new();
+                        let mut diff_ok = true;
+                        if num_accounts > 0 {
+                            let mut stack = vec![(first_addr, contents_hash.clone())];
+                            while let Some((addr, expected)) = stack.pop() {
+                                if child_hashes_query_depth(addr.length()).is_none() {
+                                    dirty_leaves.push((addr, expected));
+                                    continue;
+                                }
+                                let Some(hashes) = child_hashes_ready.get(&addr) else {
+                                    diff_ok = false;
+                                    break;
+                                };
+                                let levels = hashes.len().trailing_zeros() as usize;
+                                let Ok(previous_hashes) = store.service().child_hashes_get(
+                                    target_hash.clone(),
+                                    &addr,
+                                    levels,
+                                ) else {
+                                    diff_ok = false;
+                                    break;
+                                };
+                                let depth = addr.length() + levels;
+                                let empty = ledger_empty_hash_at_depth(depth);
+                                for ((child, exp), prev) in addr
+                                    .iter_children(depth)
+                                    .zip(hashes.iter())
+                                    .zip(previous_hashes.iter())
+                                {
+                                    if exp == &empty && prev != &empty {
+                                        if store
+                                            .service
+                                            .accounts_set(
+                                                target_hash.clone(),
+                                                &child,
+                                                &empty,
+                                                vec![],
+                                            )
+                                            .as_ref()
+                                            != Ok(&empty)
+                                        {
+                                            diff_ok = false;
+                                            break;
+                                        }
+                                    } else if exp != prev {
+                                        if child_hashes_query_depth(child.length()).is_some() {
+                                            stack.push((child, exp.clone()));
+                                        } else {
+                                            dirty_leaves.push((child, exp.clone()));
+                                        }
+                                    }
+                                }
+                                if !diff_ok {
+                                    break;
+                                }
+                            }
+                        }
+                        if diff_ok {
+                            store.dispatch(
+                                crate::transition_frontier::TransitionFrontierAction::PrefetchSnarkedAdopt {
+                                    ledger_hash: target_hash,
+                                    num_accounts,
+                                    contents_hash,
+                                    dirty_leaves,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             TransitionFrontierSyncLedgerSnarkedAction::PeersQuery => {}
 
             TransitionFrontierSyncLedgerSnarkedAction::PeerQueryNumAccountsInit { .. } => {}
@@ -75,7 +211,26 @@ impl TransitionFrontierSyncLedgerSnarkedAction {
             TransitionFrontierSyncLedgerSnarkedAction::NumAccountsSuccess { .. } => {}
 
             TransitionFrontierSyncLedgerSnarkedAction::MerkleTreeSyncPending => {}
-            TransitionFrontierSyncLedgerSnarkedAction::MerkleTreeSyncSuccess => {}
+            TransitionFrontierSyncLedgerSnarkedAction::MerkleTreeSyncSuccess => {
+                // Force the upper levels of the synced snarked ledger's Merkle
+                // tree (above the cached 64-account subtrees) to be computed
+                // once upon completion instead of after every 64-account batch.
+                if let Some(snarked_ledger_hash) = store
+                    .state()
+                    .transition_frontier
+                    .sync
+                    .ledger()
+                    .and_then(|s| s.snarked())
+                    .map(|s| s.ledger_hash().clone())
+                {
+                    if let Err(_error) = store
+                        .service
+                        .compute_snarked_ledger_hashes(&snarked_ledger_hash)
+                    {
+                        // TODO(tizoc): log this error
+                    }
+                }
+            }
 
             TransitionFrontierSyncLedgerSnarkedAction::PeerQueryAddressInit { .. } => {}
             TransitionFrontierSyncLedgerSnarkedAction::PeerQueryAddressRetry { .. } => {}
@@ -208,12 +363,28 @@ impl TransitionFrontierSyncLedgerSnarkedAction {
                 // It must be equal to the parent node hash, otherwise we got
                 // bad data from the peer. Accounts the ledger can't take are
                 // bad data too.
-                let computed_hash = store.service.accounts_set(
-                    snarked_ledger_hash.clone(),
-                    address,
-                    &parent_hash,
-                    accounts.clone(),
-                );
+                let computed_hash = if store.state().p2p.config().limits.fast_sync() {
+                    store.service.accounts_set_async(
+                        snarked_ledger_hash.clone(),
+                        address,
+                        &parent_hash,
+                        accounts.clone(),
+                        *sender,
+                    )
+                } else {
+                    Some(store.service.accounts_set(
+                        snarked_ledger_hash.clone(),
+                        address,
+                        &parent_hash,
+                        accounts.clone(),
+                    ))
+                };
+                let Some(computed_hash) = computed_hash else {
+                    // Verification and ledger insertion run off-thread; refill
+                    // the peer's freed RPC pipeline slot right away.
+                    store.dispatch(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
+                    return;
+                };
 
                 if computed_hash.as_ref() != Ok(&parent_hash) {
                     store.dispatch(
@@ -225,16 +396,6 @@ impl TransitionFrontierSyncLedgerSnarkedAction {
                     return;
                 }
 
-                // Setting accounts doesn't immediately compute the hashes in the merkle tree,
-                // so we force that here before continuing.
-                let compute_hashes_result = store
-                    .service
-                    .compute_snarked_ledger_hashes(&snarked_ledger_hash);
-
-                if let Err(_error) = compute_hashes_result {
-                    // TODO(tizoc): log this error
-                }
-
                 store.dispatch(
                     TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsAccepted {
                         address: address.clone(),
@@ -242,6 +403,7 @@ impl TransitionFrontierSyncLedgerSnarkedAction {
                         sender: *sender,
                     },
                 );
+                store.dispatch(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
             }
             TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsAccepted { .. } => {}
             TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsRejected { .. } => {}

@@ -839,6 +839,107 @@ fn kademlia_looks_up_again_only_below_the_target() {
     assert_ne!(first[0], second[0]);
 }
 
+/// A starting node that is short of peers looks for more every 5 s, but only
+/// for two minutes. One that never reaches the target then does it once a
+/// minute, as before, and not every 5 s for good.
+#[test]
+fn fast_kademlia_lookups_end_two_minutes_after_the_first() {
+    use mina_p2p::bootstrap::{
+        P2pNetworkKadBootstrapRequestStat, P2pNetworkKadBootstrapStats,
+        P2pNetworkKadBootstrapSuccessfulRequest,
+    };
+    let mut s = state(&[1]);
+    let my_id = s.0.my_id();
+    let closest_peers = kad(&mut s)
+        .routing_table
+        .closest_peers(&mina_p2p::P2pNetworkKadKey::try_from(&my_id).unwrap())
+        .map(|entry| {
+            (
+                entry.peer_id,
+                mina_p2p::P2pNetworkKadLatestRequestPeerKind::Existing,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(!closest_peers.is_empty());
+    // Each lookup takes a second, and one peer answers it.
+    let mut lookups = vec![];
+    for t in 10..400 {
+        for key in lookup_keys(&tick(&mut s, t)) {
+            lookups.push(t);
+            apply(&mut s, P2pNetworkKademliaAction::StartBootstrap { key }, t);
+            kad(&mut s).status = mina_p2p::P2pNetworkKadStatus::Bootstrapped {
+                time: at(t + 1),
+                stats: P2pNetworkKadBootstrapStats {
+                    requests: vec![P2pNetworkKadBootstrapRequestStat::Successful(
+                        P2pNetworkKadBootstrapSuccessfulRequest {
+                            peer_id: peer(1),
+                            address: opts(1),
+                            start: at(t),
+                            finish: at(t + 1),
+                            closest_peers: closest_peers.clone().into(),
+                        },
+                    )],
+                },
+            };
+            kad(&mut s).has_bootstrapped = true;
+        }
+    }
+    let (fast, slow): (Vec<u64>, Vec<u64>) = lookups.iter().partition(|t| **t < 130);
+    assert_eq!(fast.first(), Some(&10));
+    assert!(fast.windows(2).all(|w| w[1] - w[0] == 6), "{fast:?}");
+    assert!(fast.last().is_some_and(|t| *t > 120), "{fast:?}");
+    assert!(slow.len() >= 4, "{slow:?}");
+    assert!(slow.windows(2).all(|w| w[1] - w[0] == 61), "{slow:?}");
+}
+
+/// `sync_requests_per_peer` holds for an OCaml peer whether its Identify
+/// message comes before its RPC channel is ready or after. Another libp2p
+/// peer's own limit, four, still holds under it.
+#[test]
+fn the_sync_request_limit_caps_every_libp2p_peer() {
+    let identify = |agent: &str| P2pIdentifyAction::UpdatePeerInformation {
+        peer_id: peer(2),
+        addr: mina_p2p::ConnectionAddr {
+            sock_addr: "192.0.2.1:8302".parse().unwrap(),
+            incoming: false,
+        },
+        info: Box::new(mina_p2p::network::identify::P2pNetworkIdentify {
+            protocol_version: None,
+            agent_version: Some(agent.to_owned()),
+            public_key: None,
+            listen_addrs: vec![],
+            observed_addr: None,
+            protocols: vec![],
+        }),
+    };
+    let ocaml = "github.com/codaprotocol/coda/tree/master/src/app/libp2p_helper";
+    let limit = |max: Option<usize>, agent: &str, identify_first: bool| {
+        let mut s = state(&[]);
+        if let Some(max) = max {
+            s.0.config.limits = s.0.config.limits.with_sync_requests_per_peer(Some(max));
+        }
+        insert(&mut s, 2, ready_since(0));
+        let channel = P2pChannelsRpcAction::Ready { peer_id: peer(2) };
+        if identify_first {
+            apply(&mut s, identify(agent), 1);
+            apply(&mut s, channel, 2);
+        } else {
+            apply(&mut s, channel, 1);
+            apply(&mut s, identify(agent), 2);
+        }
+        let ready = s.0.get_ready_peer(&peer(2)).unwrap();
+        assert!(ready.channels.rpc_pipeline.enabled);
+        ready.channels.rpc_pipeline.peer_limit
+    };
+    for identify_first in [true, false] {
+        assert_eq!(limit(None, ocaml, identify_first), 16);
+        for max in [40, 16, 3, 1] {
+            assert_eq!(limit(Some(max), ocaml, identify_first), max);
+            assert_eq!(limit(Some(max), "mina-rust", identify_first), max.min(4));
+        }
+    }
+}
+
 /// Lookups keep I18's seed policy now that they repeat: a seed is dialled
 /// for one only while we want seed connections. And after the first
 /// lookup they dial only while we are short of the target.

@@ -240,6 +240,10 @@ pub struct P2pSyncPeerCandidate<T> {
     pub room: usize,
     /// How many of ours it hasn't answered.
     pub unanswered: usize,
+    /// Whether this peer speaks libp2p rather than WebRTC. Non-demoted libp2p
+    /// peers are sorted fastest-first without throttling slower peers to one
+    /// request at a time so bulk snarked sync saturates all healthy peers.
+    pub is_libp2p: bool,
 }
 
 /// The order to send in: every peer of `first` before any of `then`, each
@@ -301,6 +305,29 @@ pub fn plan_sync_peers<T>(
     let mut ranked_first = Vec::new();
     let mut then = Vec::new();
     for c in candidates {
+        if c.is_libp2p {
+            match c.score {
+                P2pSyncPeerScore::Unranked => first.push(Some((c.item, c.room))),
+                P2pSyncPeerScore::Measured { fastest, demoted }
+                    if !(honour_demotion && demoted) =>
+                {
+                    ranked_places.push(first.len());
+                    first.push(None);
+                    ranked_first.push((Some(fastest), c.item, c.room));
+                }
+                P2pSyncPeerScore::Unmeasured => {
+                    ranked_places.push(first.len());
+                    first.push(None);
+                    ranked_first.push((None, c.item, c.room));
+                }
+                P2pSyncPeerScore::Measured { fastest, .. } => then.push((
+                    Some(fastest),
+                    c.item,
+                    c.room.min(1usize.saturating_sub(c.unanswered)),
+                )),
+            }
+            continue;
+        }
         match c.score {
             P2pSyncPeerScore::Unranked => first.push(Some((c.item, c.room))),
             P2pSyncPeerScore::Measured { fastest, demoted }
@@ -308,7 +335,7 @@ pub fn plan_sync_peers<T>(
             {
                 ranked_places.push(first.len());
                 first.push(None);
-                ranked_first.push((fastest, c.item, c.room));
+                ranked_first.push((Some(fastest), c.item, c.room));
             }
             P2pSyncPeerScore::Measured { fastest, .. } => then.push((
                 Some(fastest),
@@ -322,8 +349,8 @@ pub fn plan_sync_peers<T>(
             )),
         }
     }
-    // Quickest first; stable, so ties keep the caller's order.
-    ranked_first.sort_by_key(|(fastest, ..)| *fastest);
+    // Quickest first (measured before unmeasured); stable, so ties keep the caller's order.
+    ranked_first.sort_by_key(|(fastest, ..)| (fastest.is_none(), *fastest));
     for (place, (_, item, room)) in ranked_places.into_iter().zip(ranked_first) {
         first[place] = Some((item, room));
     }
@@ -371,6 +398,7 @@ mod tests {
             },
             room,
             unanswered: 5 - room,
+            is_libp2p: false,
         }
     }
 
@@ -392,6 +420,7 @@ mod tests {
             score,
             room,
             unanswered,
+            is_libp2p: false,
         }
     }
 
@@ -596,7 +625,10 @@ mod tests {
         );
         let mut libp2p = fresh(&stats);
         libp2p.rpc_pipeline = P2pRpcPipeline::for_peer(true, 5);
-        assert_eq!(libp2p.sync_peer_score(now), P2pSyncPeerScore::Unranked);
+        assert_eq!(libp2p.sync_peer_score(now), P2pSyncPeerScore::Unmeasured);
+        let mut unenabled = fresh(&stats);
+        unenabled.rpc_pipeline = P2pRpcPipeline::default();
+        assert_eq!(unenabled.sync_peer_score(now), P2pSyncPeerScore::Unranked);
 
         stats.record_answer(at_ms(9_000), at_ms(9_050));
         let measured = |demoted| P2pSyncPeerScore::Measured {

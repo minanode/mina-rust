@@ -385,6 +385,8 @@ pub struct P2pLimits {
     libp2p_target_peers: Limit<usize>,
     #[serde(default = "P2pLimits::default_staged_ledger_streams")]
     staged_ledger_streams: Limit<usize>,
+    #[serde(default = "P2pLimits::default_sync_requests_per_peer")]
+    sync_requests_per_peer: Limit<usize>,
 }
 
 macro_rules! limit {
@@ -665,6 +667,26 @@ impl P2pLimits {
         /// Sets how many WebRTC peers the sync fetches one staged ledger from at once.
         with_staged_ledger_streams
     );
+    limit!(
+        #[doc = "The most sync requests we keep unanswered with one libp2p peer. Each peer's own limit still holds ([`crate::channels::rpc::P2pRpcPipeline`]). At 1 the sync asks a peer one question at a time, and the node turns off the rest of the fast sync too ([`Self::fast_sync`])."]
+        sync_requests_per_peer,
+        /// Sets the most sync requests we keep unanswered with one libp2p peer.
+        with_sync_requests_per_peer
+    );
+
+    /// Whether the sync may fetch data early, ask a second peer for a slow
+    /// answer, and check accounts off the state machine thread. Off when a
+    /// peer gets one sync request at a time.
+    pub fn fast_sync(&self) -> bool {
+        match self.sync_requests_per_peer {
+            Limit::Some(n) => n > 1,
+            Limit::Unlimited => true,
+        }
+    }
+
+    const fn default_sync_requests_per_peer() -> Limit<usize> {
+        Limit::Some(crate::channels::rpc::DEFAULT_SYNC_REQUESTS_PER_PEER)
+    }
 
     const fn default_max_redials_per_minute() -> Limit<usize> {
         Limit::Some(20)
@@ -833,6 +855,7 @@ impl Default for P2pLimits {
             max_dials_per_minute,
             libp2p_target_peers,
             staged_ledger_streams: Self::default_staged_ledger_streams(),
+            sync_requests_per_peer: Self::default_sync_requests_per_peer(),
         }
     }
 }

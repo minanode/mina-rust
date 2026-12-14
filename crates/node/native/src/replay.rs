@@ -31,9 +31,9 @@ pub fn replay_state_with_input_actions(
         // TODO(binier): we shouldn't have to do this, but serialized
         // index/srs doesn't match deserialized one.
         state.snark.block_verify.verifier_index = BlockVerifier::make();
-        state.snark.block_verify.verifier_srs = mina_node::snark::get_srs();
+        state.snark.block_verify.verifier_srs = mina_node::snark::get_srs().into();
         state.snark.user_command_verify.verifier_index = TransactionVerifier::make();
-        state.snark.user_command_verify.verifier_srs = mina_node::snark::get_srs();
+        state.snark.user_command_verify.verifier_srs = mina_node::snark::get_srs().into();
         state
     };
 

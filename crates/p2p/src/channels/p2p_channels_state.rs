@@ -108,15 +108,14 @@ impl P2pChannelsState {
         self.next_local_rpc_id
     }
 
-    /// Whether a sync request, a ledger query or a block, may go to the peer
-    /// now: in the RPC channel's request slot, or pipelined behind it
-    /// ([`P2pRpcPipeline`]).
+    /// Whether a ledger-query sync request may go to the peer now: in the RPC
+    /// channel's request slot, or pipelined behind it ([`P2pRpcPipeline`]).
     pub fn can_send_sync_request(&self) -> bool {
         self.rpc.can_send_request() || self.rpc_pipeline.has_room(&self.rpc)
     }
 
-    /// How many more sync requests the peer takes now: one in a free slot,
-    /// and for a WebRTC peer as many as the pipeline has room for.
+    /// How many more ledger-query sync requests the peer takes now: one in a
+    /// free slot, plus pipeline capacity.
     pub fn sync_request_room(&self) -> usize {
         let slot = usize::from(self.rpc.can_send_request());
         if !self.rpc_pipeline.enabled {
@@ -131,10 +130,54 @@ impl P2pChannelsState {
         }
     }
 
+    pub fn has_unanswered_block_rpc(&self) -> bool {
+        self.rpc
+            .unanswered_local_rpc()
+            .is_some_and(|(_, req)| matches!(req, P2pRpcRequest::Block(..)))
+            || self
+                .rpc_pipeline
+                .requests
+                .iter()
+                .any(|r| matches!(r.request.as_ref(), P2pRpcRequest::Block(..)))
+    }
+
+    /// Whether a block sync request may go to the peer now. Verified OCaml
+    /// libp2p peers allow 1 concurrent block request alongside pipelined ledger
+    /// queries (respecting OCaml's per-peer block rate limit); other libp2p
+    /// peers stay single-slot; WebRTC peers pipeline blocks too.
+    pub fn can_send_block_request(&self) -> bool {
+        if self.rpc_pipeline.is_ocaml_pipeline() {
+            !self.has_unanswered_block_rpc()
+                && (self.rpc.can_send_request() || self.rpc_pipeline.has_room(&self.rpc))
+        } else if self.rpc_pipeline.is_libp2p {
+            self.rpc.can_send_request() && self.rpc_pipeline.requests.is_empty()
+        } else {
+            self.can_send_sync_request()
+        }
+    }
+
+    /// How many more block sync requests the peer takes now.
+    pub fn block_request_room(&self) -> usize {
+        if self.rpc_pipeline.is_libp2p {
+            usize::from(self.can_send_block_request())
+        } else {
+            self.sync_request_room()
+        }
+    }
+
     /// Whether `request` may go to the peer now.
     pub fn can_send_rpc(&self, request: &P2pRpcRequest) -> bool {
+        if self.rpc_pipeline.is_libp2p
+            && !self.rpc_pipeline.requests.is_empty()
+            && !matches!(request, P2pRpcRequest::LedgerQuery(..))
+            && !(self.rpc_pipeline.is_ocaml_pipeline()
+                && matches!(request, P2pRpcRequest::Block(..))
+                && !self.has_unanswered_block_rpc())
+        {
+            return false;
+        }
         self.rpc.can_send_request()
-            || (P2pRpcPipeline::takes(request) && self.rpc_pipeline.has_room(&self.rpc))
+            || (self.rpc_pipeline.takes_request(request) && self.rpc_pipeline.has_room(&self.rpc))
     }
 
     /// Whether `id` is one of our requests the peer hasn't answered.

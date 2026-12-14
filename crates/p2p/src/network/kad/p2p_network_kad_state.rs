@@ -13,6 +13,13 @@ use crate::{
     is_time_passed, ConnectionAddr, P2pTimeouts, PeerId, StreamId, StreamState,
 };
 
+/// How often a starting node that is short of peers looks for more.
+const FAST_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// How long after the first lookup starts those fast lookups last. A node
+/// still short of peers then goes back to `kademlia_bootstrap`, so a node
+/// that never reaches the target doesn't query the network for good.
+const FAST_RETRY_WINDOW: Duration = Duration::from_secs(120);
+
 /// Kademlia status.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, MallocSizeOf)]
 #[serde(tag = "type")]
@@ -33,12 +40,14 @@ pub enum P2pNetworkKadStatus {
 }
 
 impl P2pNetworkKadStatus {
-    pub(crate) fn can_bootstrap(&self, now: Timestamp, timeouts: &P2pTimeouts) -> bool {
+    fn can_bootstrap(&self, now: Timestamp, timeouts: &P2pTimeouts, fast_retry: bool) -> bool {
         match self {
             P2pNetworkKadStatus::Init => true,
             P2pNetworkKadStatus::Bootstrapping(_) => false,
             P2pNetworkKadStatus::Bootstrapped { time, stats } => {
-                let timeout = if stats.requests.iter().any(|req| {
+                let timeout = if fast_retry {
+                    Some(FAST_RETRY_INTERVAL)
+                } else if stats.requests.iter().any(|req| {
                         matches!(req, P2pNetworkKadBootstrapRequestStat::Successful(req) if !req.closest_peers.is_empty())
                     }) {
                         timeouts.kademlia_bootstrap
@@ -61,6 +70,10 @@ pub struct P2pNetworkKadState {
     pub status: P2pNetworkKadStatus,
     pub filter_addrs: bool,
     pub has_bootstrapped: bool,
+    /// When the first lookup started.
+    #[serde(default)]
+    #[ignore_malloc_size_of = "doesn't allocate"]
+    pub first_lookup_at: Option<Timestamp>,
 }
 
 impl Default for P2pNetworkKadState {
@@ -76,11 +89,29 @@ impl Default for P2pNetworkKadState {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(true),
             has_bootstrapped: false,
+            first_lookup_at: None,
         }
     }
 }
 
 impl P2pNetworkKadState {
+    /// Whether a lookup may start now. `wants_more_peers`: the node has fewer
+    /// ready libp2p peers than its target, which brings lookups closer
+    /// together, but only for [`FAST_RETRY_WINDOW`] after the first one.
+    pub(crate) fn can_bootstrap(
+        &self,
+        now: Timestamp,
+        timeouts: &P2pTimeouts,
+        wants_more_peers: bool,
+    ) -> bool {
+        let starting = self.first_lookup_at.is_none_or(|first| {
+            now.checked_sub(first)
+                .is_none_or(|elapsed| elapsed < FAST_RETRY_WINDOW)
+        });
+        self.status
+            .can_bootstrap(now, timeouts, wants_more_peers && starting)
+    }
+
     pub fn can_reserve_partial_frame(&self, peer: &PeerId, extra: usize) -> bool {
         self.partial_frame_bytes(None).saturating_add(extra) <= 64 * 1024 * 1024
             && self.partial_frame_bytes(Some(peer)).saturating_add(extra) <= 8 * 1024 * 1024

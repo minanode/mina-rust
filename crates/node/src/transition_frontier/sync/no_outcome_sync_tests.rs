@@ -178,6 +178,7 @@ fn ocaml_404_stale_answers_are_ignored_across_a_b_a_targets() {
                     queue: Default::default(),
                     unavailable_peers: Default::default(),
                     peer_query_errors: Default::default(),
+                    confirmed_peers: Default::default(),
                     pending_addresses: [(
                         address.clone(),
                         LedgerAddressQueryPending {
@@ -405,6 +406,7 @@ fn staged_parts_without_an_outcome_are_retried_once_stale() {
         pending_coinbase,
         staged_ledger_hash: root.snarked_ledger_hash().clone(),
         needed_blocks: List::new(),
+        needed_block_hashes: Default::default(),
     });
     let wire = Arc::new(valid.to_wire());
     let mut target = SyncLedgerTarget::root(&root).with_staged().unwrap();

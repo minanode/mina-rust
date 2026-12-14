@@ -85,6 +85,12 @@ The most peer connections the node keeps.
 
 Default: `100`.
 
+#### `--sync-requests-per-peer <N>`
+
+The most sync requests the node keeps waiting with one libp2p peer, 1 to 40. Lower it if the node drops its peers while it syncs on a slow connection. At 1 it asks each libp2p peer one thing at a time and fetches nothing early.
+
+Default: `16`. Environment: `MINA_SYNC_REQUESTS_PER_PEER`.
+
 #### `--libp2p-port <PORT>`
 
 The TCP port for libp2p peer connections.

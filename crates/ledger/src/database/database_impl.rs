@@ -236,7 +236,7 @@ impl DatabaseImpl<V2> {
     }
 
     /// The account in slot `index`, from memory, the overlay or the file.
-    fn slot(&self, index: u64) -> Option<Cow<'_, Account>> {
+    pub(crate) fn slot(&self, index: u64) -> Option<Cow<'_, Account>> {
         match &self.disk {
             None => self
                 .accounts
@@ -586,6 +586,26 @@ impl DatabaseImpl<V2> {
                 .unwrap_or_else(|| self.hashes_matrix.empty_hash_at_height(0));
         }
 
+        // Fast path: during out-of-order snarked-ledger sync from an empty
+        // database, `last_account` jumps near the end of the ledger while
+        // earlier subtrees are still completely empty. Skip descending and
+        // hashing empty subtrees when no slot under `addr` is occupied.
+        if self.naccounts == 0 && self.hashes_matrix.is_empty() {
+            return self.hashes_matrix.empty_hash_at_height(current_depth);
+        }
+        if self.disk.is_none() && current_depth <= 6 {
+            let first = (addr.to_index().0 << current_depth) as usize;
+            if first >= self.accounts.len() {
+                return self.hashes_matrix.empty_hash_at_height(current_depth);
+            }
+            let end = first
+                .saturating_add(1usize << current_depth)
+                .min(self.accounts.len());
+            if self.accounts[first..end].iter().all(Option::is_none) {
+                return self.hashes_matrix.empty_hash_at_height(current_depth);
+            }
+        }
+
         let mut get_child_hash = |addr: Address| {
             if let Some(hash) = self.hashes_matrix.get(&addr) {
                 *hash
@@ -602,6 +622,10 @@ impl DatabaseImpl<V2> {
         match self.hashes_matrix.get(&addr) {
             Some(hash) => *hash,
             None => {
+                let empty_child = self.hashes_matrix.empty_hash_at_height(current_depth - 1);
+                if left_hash == empty_child && right_hash == empty_child {
+                    return self.hashes_matrix.empty_hash_at_height(current_depth);
+                }
                 let hash = V2::hash_node(current_depth - 1, left_hash, right_hash);
                 self.hashes_matrix.set(&addr, hash);
                 hash
@@ -685,6 +709,10 @@ impl DatabaseImpl<V2> {
 
     pub fn set_cached_hash(&mut self, addr: &Address, hash: Fp) {
         self.hashes_matrix.set(addr, hash);
+    }
+
+    pub fn set_or_replace_cached_hash(&mut self, addr: &Address, hash: Fp) {
+        self.hashes_matrix.set_or_replace(addr, hash);
     }
 
     pub fn empty_hash_at_height(&mut self, height: usize) -> Fp {

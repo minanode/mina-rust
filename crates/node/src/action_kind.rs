@@ -733,6 +733,17 @@ pub enum ActionKind {
     TransitionFrontierGenesisLedgersLoadSuccess,
     TransitionFrontierGenesisProvenInject,
     TransitionFrontierLedgerRecovery,
+    TransitionFrontierPrefetchBlockError,
+    TransitionFrontierPrefetchBlockPending,
+    TransitionFrontierPrefetchBlockSuccess,
+    TransitionFrontierPrefetchPoll,
+    TransitionFrontierPrefetchSnarkedAdopt,
+    TransitionFrontierPrefetchSnarkedError,
+    TransitionFrontierPrefetchSnarkedPending,
+    TransitionFrontierPrefetchSnarkedSuccess,
+    TransitionFrontierPrefetchStagedPartsError,
+    TransitionFrontierPrefetchStagedPartsPending,
+    TransitionFrontierPrefetchStagedPartsSuccess,
     TransitionFrontierSyncFailed,
     TransitionFrontierSynced,
     TransitionFrontierVerificationRecorded,
@@ -874,7 +885,7 @@ pub enum ActionKind {
 }
 
 impl ActionKind {
-    pub const COUNT: u16 = 743;
+    pub const COUNT: u16 = 754;
 }
 
 impl std::fmt::Display for ActionKind {
@@ -1042,6 +1053,27 @@ impl ActionKindGet for TransitionFrontierAction {
             Self::GenesisLedgersLoadError { .. } => {
                 ActionKind::TransitionFrontierGenesisLedgersLoadError
             }
+            Self::PrefetchPoll => ActionKind::TransitionFrontierPrefetchPoll,
+            Self::PrefetchStagedPartsPending { .. } => {
+                ActionKind::TransitionFrontierPrefetchStagedPartsPending
+            }
+            Self::PrefetchStagedPartsSuccess { .. } => {
+                ActionKind::TransitionFrontierPrefetchStagedPartsSuccess
+            }
+            Self::PrefetchStagedPartsError { .. } => {
+                ActionKind::TransitionFrontierPrefetchStagedPartsError
+            }
+            Self::PrefetchBlockPending { .. } => ActionKind::TransitionFrontierPrefetchBlockPending,
+            Self::PrefetchBlockSuccess { .. } => ActionKind::TransitionFrontierPrefetchBlockSuccess,
+            Self::PrefetchBlockError { .. } => ActionKind::TransitionFrontierPrefetchBlockError,
+            Self::PrefetchSnarkedPending { .. } => {
+                ActionKind::TransitionFrontierPrefetchSnarkedPending
+            }
+            Self::PrefetchSnarkedSuccess { .. } => {
+                ActionKind::TransitionFrontierPrefetchSnarkedSuccess
+            }
+            Self::PrefetchSnarkedError { .. } => ActionKind::TransitionFrontierPrefetchSnarkedError,
+            Self::PrefetchSnarkedAdopt { .. } => ActionKind::TransitionFrontierPrefetchSnarkedAdopt,
         }
     }
 }

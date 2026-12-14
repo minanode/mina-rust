@@ -11,6 +11,13 @@ pub enum LedgerEvent {
         id: u32,
         result: Result<std::collections::BTreeMap<ledger::AccountId, ledger::Account>, String>,
     },
+    SyncAccountsSet {
+        snarked_ledger_hash: mina_p2p_messages::v2::LedgerHash,
+        address: super::LedgerAddress,
+        sender: crate::p2p::PeerId,
+        count: u64,
+        accepted: bool,
+    },
     Verification(crate::verification::VerificationUpdate),
     Write(LedgerWriteResponse),
     Read(LedgerReadId, LedgerReadResponse),
@@ -23,6 +30,19 @@ impl std::fmt::Display for LedgerEvent {
         match self {
             Self::TransactionPoolAccounts { id, result } => {
                 write!(f, "TransactionPoolAccounts, {id}, {}", res_kind_str(result))
+            }
+            Self::SyncAccountsSet {
+                address,
+                count,
+                accepted,
+                ..
+            } => {
+                write!(
+                    f,
+                    "SyncAccountsSet, {}, {count}, {}",
+                    address.to_index().0,
+                    if *accepted { "Ok" } else { "Err" }
+                )
             }
             Self::Verification(_) => write!(f, "Verification"),
             Self::Write(resp) => {
