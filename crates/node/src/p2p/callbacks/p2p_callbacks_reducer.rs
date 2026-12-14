@@ -229,6 +229,7 @@ impl crate::State {
             }
             P2pCallbacksAction::P2pChannelsStreamingRpcReady => {
                 dispatcher.push(TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchInit);
+                dispatcher.push(crate::TransitionFrontierAction::PrefetchPoll);
             }
             P2pCallbacksAction::P2pChannelsStreamingRpcTimeout { peer_id, id } => {
                 let peer_id = *peer_id;
@@ -242,13 +243,24 @@ impl crate::State {
                     bug_condition!("peer: {:?} pending_local_rpc_kind() returned None", peer_id);
                     return;
                 };
-                dispatcher.push(
-                    TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchError {
+                if state
+                    .transition_frontier
+                    .prefetch
+                    .has_staged_rpc(peer_id, rpc_id, true)
+                {
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchStagedPartsError {
                         peer_id,
                         rpc_id,
-                        error: PeerStagedLedgerPartsFetchError::Timeout,
-                    },
-                );
+                    });
+                } else {
+                    dispatcher.push(
+                        TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchError {
+                            peer_id,
+                            rpc_id,
+                            error: PeerStagedLedgerPartsFetchError::Timeout,
+                        },
+                    );
+                }
                 dispatcher.push(P2pDisconnectionAction::Init {
                     peer_id,
                     reason: P2pDisconnectionReason::TransitionFrontierStreamingRpcTimeout(rpc_kind),
@@ -261,6 +273,34 @@ impl crate::State {
             } => {
                 let peer_id = *peer_id;
                 let rpc_id = *id;
+
+                if state
+                    .transition_frontier
+                    .prefetch
+                    .has_staged_rpc(peer_id, rpc_id, true)
+                {
+                    match response {
+                        None => {
+                            dispatcher.push(
+                                crate::TransitionFrontierAction::PrefetchStagedPartsError {
+                                    peer_id,
+                                    rpc_id,
+                                },
+                            );
+                        }
+                        Some(P2pStreamingRpcResponseFull::StagedLedgerParts(parts)) => {
+                            dispatcher.push(
+                                crate::TransitionFrontierAction::PrefetchStagedPartsSuccess {
+                                    peer_id,
+                                    rpc_id,
+                                    parts: parts.clone(),
+                                },
+                            );
+                        }
+                    }
+                    dispatcher.push(crate::TransitionFrontierAction::PrefetchPoll);
+                    return;
+                }
 
                 match response {
                     None => {

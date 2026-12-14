@@ -182,10 +182,16 @@ impl P2pChannelsState {
 
     /// Whether `id` is one of our requests the peer hasn't answered.
     pub fn is_rpc_unanswered(&self, id: P2pRpcId) -> bool {
+        self.unanswered_rpc(id).is_some()
+    }
+
+    /// The unanswered request with this id, in either the slot or the pipeline.
+    pub fn unanswered_rpc(&self, id: P2pRpcId) -> Option<&P2pRpcRequest> {
         self.rpc
             .unanswered_local_rpc()
-            .is_some_and(|(rpc_id, _)| rpc_id == id)
-            || self.rpc_pipeline.get(id).is_some()
+            .filter(|(rpc_id, _)| *rpc_id == id)
+            .map(|(_, request)| request)
+            .or_else(|| self.rpc_pipeline.get(id).map(|r| r.request.as_ref()))
     }
 
     /// Our requests the peer hasn't answered, in the slot and the pipeline.

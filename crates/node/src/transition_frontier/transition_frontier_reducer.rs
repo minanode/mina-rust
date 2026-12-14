@@ -4,6 +4,7 @@ use super::{
     GenesisLedgersState, TransitionFrontierAction, TransitionFrontierActionWithMetaRef,
     TransitionFrontierState,
 };
+use crate::p2p::channels::rpc::P2pRpcRequest;
 use mina_core::block::AppliedBlock;
 
 impl TransitionFrontierState {
@@ -12,14 +13,23 @@ impl TransitionFrontierState {
         action: TransitionFrontierActionWithMetaRef<'_>,
         skip_proof_verification: bool,
     ) {
+        let (action, meta) = action.split();
+        let staking_accounts =
+            staking_accounts_from_webrtc(state_context.unsafe_get_state(), action);
         let Ok(state) = state_context.get_substate_mut() else {
             // TODO: log or propagate
             return;
         };
-        let (action, meta) = action.split();
 
         // Drop the diff, it's been processed in the effect
         state.chain_diff.take();
+
+        if let Some(accounts) = staking_accounts {
+            state
+                .prefetch
+                .accounts_speed
+                .received(accounts, meta.time());
+        }
 
         match action {
             TransitionFrontierAction::VerificationRecorded { .. } => {}
@@ -94,7 +104,7 @@ impl TransitionFrontierState {
                             .prefetch
                             .staged_parts_ready
                             .as_ref()
-                            .is_some_and(|(h, _, _, _)| h != root_block.hash())
+                            .is_some_and(|r| r.block_hash != *root_block.hash())
                         {
                             state.prefetch.staged_parts_ready = None;
                         }
@@ -183,11 +193,26 @@ impl TransitionFrontierState {
                     _ => {}
                 }
                 let mut adoption = super::PrefetchedSyncAdoption::default();
+                let mut adopt_staged_target = None;
+                let best_chain = state.best_chain.clone();
                 match a {
                     Sync::BlocksPending => {
                         adoption.blocks_ready = std::mem::take(&mut state.prefetch.blocks_ready);
                         adoption.blocks_in_flight =
                             std::mem::take(&mut state.prefetch.blocks_in_flight);
+                        let p2p = &state_context.unsafe_get_state().p2p;
+                        adoption
+                            .blocks_in_flight
+                            .retain(|hash, (peer_id, id, sent)| {
+                                let Some(peer) = p2p.get_ready_peer(peer_id) else {
+                                    return false;
+                                };
+                                peer.connected_since <= *sent
+                                    && matches!(
+                                        peer.channels.unanswered_rpc(*id),
+                                        Some(P2pRpcRequest::Block(requested)) if requested == hash
+                                    )
+                            });
                     }
                     Sync::Ledger(SyncLedger::Staged(Staged::PartsFetchPending)) => {
                         if let Some(target_block_hash) = state
@@ -201,28 +226,38 @@ impl TransitionFrontierState {
                                 .prefetch
                                 .staged_parts_ready
                                 .as_ref()
-                                .is_some_and(|(h, _, _, _)| h == &target_block_hash)
+                                .is_some_and(|r| r.block_hash == target_block_hash)
                             {
-                                if let Some((_, peer_id, parts, prevalidated)) =
-                                    state.prefetch.staged_parts_ready.take()
-                                {
-                                    adoption.staged_parts_ready =
-                                        Some((peer_id, parts, prevalidated));
-                                }
-                            } else if state
-                                .prefetch
-                                .staged_parts_in_flight
-                                .as_ref()
-                                .is_some_and(|f| f.block_hash == target_block_hash)
-                            {
-                                adoption.staged_parts_in_flight =
-                                    state.prefetch.staged_parts_in_flight.take();
+                                adoption.staged_parts_ready =
+                                    state.prefetch.staged_parts_ready.take();
+                            } else {
+                                adopt_staged_target = Some(target_block_hash);
                             }
                         }
                     }
                     _ => {}
                 }
-                let best_chain = state.best_chain.clone();
+                if let Some(target_block_hash) = adopt_staged_target {
+                    let global = state_context.unsafe_get_state();
+                    let live_matching: Vec<_> = global
+                        .transition_frontier
+                        .prefetch
+                        .staged_parts_in_flight
+                        .iter()
+                        .filter(|f| {
+                            f.block_hash == target_block_hash
+                                && is_staged_prefetch_live(&global.p2p, f)
+                        })
+                        .cloned()
+                        .collect();
+                    if let Ok(state) = state_context.get_substate_mut() {
+                        state
+                            .prefetch
+                            .staged_parts_in_flight
+                            .retain(|f| f.block_hash != target_block_hash);
+                    }
+                    adoption.staged_parts_in_flight = live_matching;
+                }
                 super::sync::TransitionFrontierSyncState::reducer(
                     mina_core::Substate::from_compatible_substate(state_context),
                     meta.with_action(a),
@@ -352,38 +387,62 @@ impl TransitionFrontierState {
                 // Prune any stale or dead-peer in-flight prefetch tracking.
                 let now = meta.time();
                 let global = state_context.unsafe_get_state();
-                let stale_staged = global
-                    .transition_frontier
-                    .prefetch
-                    .staged_parts_in_flight
-                    .as_ref()
-                    .is_some_and(|f| {
-                        let root_changed = global
-                            .transition_frontier
-                            .sync
-                            .root_block()
-                            .is_none_or(|r| r.hash() != &f.block_hash);
-                        let rpc_dead = global
-                            .p2p
-                            .get_ready_peer(&f.peer_id)
-                            .is_none_or(|p| !p.channels.is_rpc_unanswered(f.rpc_id));
-                        root_changed || rpc_dead
-                    });
+                let Some(p2p) = global.p2p.ready() else {
+                    return;
+                };
+                let stale_rpc =
+                    |peer_id: &crate::p2p::PeerId, rpc_id, sent, native_timeout_secs| {
+                        let Some(peer) = p2p.get_ready_peer(peer_id) else {
+                            return true;
+                        };
+                        if !peer.channels.is_rpc_unanswered(rpc_id) {
+                            return true;
+                        }
+                        if p2p.is_libp2p_peer(peer_id) {
+                            now.checked_sub(sent).is_some_and(|d| {
+                                d >= std::time::Duration::from_secs(native_timeout_secs)
+                            })
+                        } else {
+                            // The transport's timeout can be turned off in
+                            // the config, so a WebRTC prefetch also expires
+                            // at the ceiling of its native timeout, counted
+                            // from the send. With default timeouts the
+                            // transport gives up first or at the same time.
+                            let ceiling = crate::p2p::channels::stretched_timeout(
+                                std::time::Duration::from_secs(native_timeout_secs),
+                            );
+                            peer.connected_since > sent
+                                || p2p.is_peer_rpc_timed_out(peer_id, rpc_id, now)
+                                || now.checked_sub(sent).is_some_and(|d| d >= ceiling)
+                        }
+                    };
+                let mut stale_staged = Vec::new();
+                let mut cancel_staged_streams = Vec::new();
+                for f in &global.transition_frontier.prefetch.staged_parts_in_flight {
+                    let root_changed = global
+                        .transition_frontier
+                        .sync
+                        .root_block()
+                        .is_none_or(|r| r.hash() != &f.block_hash);
+                    let peer = global.p2p.get_ready_peer(&f.peer_id);
+                    let rpc_dead = !is_staged_prefetch_live(&global.p2p, f);
+                    if root_changed || rpc_dead {
+                        stale_staged.push((f.peer_id, f.rpc_id));
+                        if root_changed
+                            && f.is_streaming
+                            && !rpc_dead
+                            && peer.is_some_and(|p| p.channels.staged_ledger_from_last)
+                        {
+                            cancel_staged_streams.push((f.peer_id, f.rpc_id));
+                        }
+                    }
+                }
                 let stale_blocks: Vec<mina_p2p_messages::v2::StateHash> = global
                     .transition_frontier
                     .prefetch
                     .blocks_in_flight
                     .iter()
-                    .filter(|(_, (peer_id, rpc_id, sent))| {
-                        let too_old = now
-                            .checked_sub(*sent)
-                            .is_some_and(|d| d >= std::time::Duration::from_secs(8));
-                        let rpc_dead = global
-                            .p2p
-                            .get_ready_peer(peer_id)
-                            .is_none_or(|p| !p.channels.is_rpc_unanswered(*rpc_id));
-                        too_old || rpc_dead
-                    })
+                    .filter(|(_, (peer_id, rpc_id, sent))| stale_rpc(peer_id, *rpc_id, *sent, 8))
                     .map(|(h, _)| h.clone())
                     .collect();
                 let stale_snarked: Vec<(crate::p2p::PeerId, crate::p2p::channels::rpc::P2pRpcId)> =
@@ -407,22 +466,16 @@ impl TransitionFrontierState {
                                 .map(|(_, p, id, sent)| (*p, *id, *sent));
                             na.chain(hi).chain(ai)
                         })
-                        .filter(|(peer_id, rpc_id, sent)| {
-                            let too_old = now
-                                .checked_sub(*sent)
-                                .is_some_and(|d| d >= std::time::Duration::from_secs(4));
-                            let rpc_dead = global
-                                .p2p
-                                .get_ready_peer(peer_id)
-                                .is_none_or(|p| !p.channels.is_rpc_unanswered(*rpc_id));
-                            too_old || rpc_dead
-                        })
+                        .filter(|(peer_id, rpc_id, sent)| stale_rpc(peer_id, *rpc_id, *sent, 4))
                         .map(|(p, id, _)| (p, id))
                         .collect();
                 if let Ok(state) = state_context.get_substate_mut() {
                     state.prefetch.last_poll_at = Some(now);
-                    if stale_staged {
-                        state.prefetch.staged_parts_in_flight = None;
+                    if !stale_staged.is_empty() {
+                        state
+                            .prefetch
+                            .staged_parts_in_flight
+                            .retain(|f| !stale_staged.contains(&(f.peer_id, f.rpc_id)));
                     }
                     for h in stale_blocks {
                         state.prefetch.blocks_in_flight.remove(&h);
@@ -493,32 +546,79 @@ impl TransitionFrontierState {
                         }
                     }
                 }
+                if !cancel_staged_streams.is_empty() {
+                    let dispatcher = state_context.into_dispatcher();
+                    for (peer_id, id) in cancel_staged_streams {
+                        dispatcher.push(
+                            crate::p2p::channels::streaming_rpc::P2pChannelsStreamingRpcAction::RequestCancel {
+                                peer_id,
+                                id,
+                            },
+                        );
+                    }
+                }
             }
             TransitionFrontierAction::PrefetchStagedPartsPending {
                 block_hash,
                 peer_id,
                 rpc_id,
+                is_streaming,
             } => {
                 state
                     .prefetch
-                    .staged_asked_early(*peer_id, block_hash.clone(), meta.time());
-                state.prefetch.staged_parts_in_flight = Some(super::PrefetchedStagedInFlight {
-                    block_hash: block_hash.clone(),
-                    peer_id: *peer_id,
-                    rpc_id: *rpc_id,
-                    time: meta.time(),
-                });
+                    .staged_parts_in_flight
+                    .retain(|f| f.peer_id != *peer_id && f.block_hash == *block_hash);
+                // OCaml limits how often it answers this. A WebRTC stream
+                // has no such limit.
+                if !*is_streaming {
+                    state
+                        .prefetch
+                        .staged_asked_early(*peer_id, block_hash.clone(), meta.time());
+                }
+                state
+                    .prefetch
+                    .staged_parts_in_flight
+                    .push(super::PrefetchedStagedInFlight {
+                        block_hash: block_hash.clone(),
+                        peer_id: *peer_id,
+                        rpc_id: *rpc_id,
+                        time: meta.time(),
+                        is_streaming: *is_streaming,
+                    });
             }
             TransitionFrontierAction::PrefetchStagedPartsSuccess {
                 peer_id,
                 rpc_id,
                 parts,
             } => {
-                if let Some(in_flight) = state
+                if let Some(pos) = state
                     .prefetch
                     .staged_parts_in_flight
-                    .take_if(|f| f.peer_id == *peer_id && f.rpc_id == *rpc_id)
+                    .iter()
+                    .position(|f| f.peer_id == *peer_id && f.rpc_id == *rpc_id)
                 {
+                    let in_flight = state.prefetch.staged_parts_in_flight.remove(pos);
+                    let partner_peers = if in_flight.is_streaming {
+                        state
+                            .prefetch
+                            .staged_parts_in_flight
+                            .iter()
+                            .filter(|f| {
+                                f.is_streaming
+                                    && f.block_hash == in_flight.block_hash
+                                    && f.peer_id != *peer_id
+                            })
+                            .map(|f| (f.peer_id, f.rpc_id, f.time))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    // STAGED-SPLIT already cancelled the opposite-direction partner
+                    // stream on completion; clear tracking for this root.
+                    state
+                        .prefetch
+                        .staged_parts_in_flight
+                        .retain(|f| f.block_hash != in_flight.block_hash);
                     let prevalidated = if mina_core::thread::is_rayon_pool_ready() {
                         state
                             .sync
@@ -544,15 +644,28 @@ impl TransitionFrontierState {
                     } else {
                         None
                     };
-                    state.prefetch.staged_parts_ready =
-                        Some((in_flight.block_hash, *peer_id, parts.clone(), prevalidated));
+                    state.prefetch.staged_parts_ready = Some(super::PrefetchedStagedPartsReady {
+                        block_hash: in_flight.block_hash,
+                        peer_id: *peer_id,
+                        partner_peers,
+                        parts: parts.clone(),
+                        prevalidated,
+                    });
                 }
             }
             TransitionFrontierAction::PrefetchStagedPartsError { peer_id, rpc_id } => {
-                state
+                if let Some(pos) = state
                     .prefetch
                     .staged_parts_in_flight
-                    .take_if(|f| f.peer_id == *peer_id && f.rpc_id == *rpc_id);
+                    .iter()
+                    .position(|f| f.peer_id == *peer_id && f.rpc_id == *rpc_id)
+                {
+                    state.prefetch.staged_parts_in_flight.remove(pos);
+                    state
+                        .prefetch
+                        .staged_failed_peers
+                        .insert(*peer_id, meta.time());
+                }
             }
             TransitionFrontierAction::PrefetchBlockPending {
                 block_hash,
@@ -922,6 +1035,62 @@ fn fail_snarked_prefetch_rpc(
         }
     }
     pf.failed_peers.insert(peer_id, now);
+}
+
+/// The staking ledger's accounts that `action` brings from a WebRTC peer.
+fn staking_accounts_from_webrtc<'a>(
+    state: &crate::State,
+    action: &'a TransitionFrontierAction,
+) -> Option<&'a [mina_p2p_messages::v2::MinaBaseAccountBinableArgStableV2]> {
+    use super::sync::{
+        ledger::{
+            snarked::TransitionFrontierSyncLedgerSnarkedAction, TransitionFrontierSyncLedgerAction,
+        },
+        TransitionFrontierSyncAction,
+    };
+
+    let TransitionFrontierAction::Sync(TransitionFrontierSyncAction::Ledger(
+        TransitionFrontierSyncLedgerAction::Snarked(
+            TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsReceived {
+                accounts,
+                sender,
+                ..
+            },
+        ),
+    )) = action
+    else {
+        return None;
+    };
+    let is_staking = matches!(
+        state.transition_frontier.sync,
+        TransitionFrontierSyncState::StakingLedgerPending(_)
+    );
+    let is_webrtc = state
+        .p2p
+        .ready()
+        .is_some_and(|p2p| !p2p.is_libp2p_peer(sender));
+    (is_staking && is_webrtc).then_some(accounts.as_slice())
+}
+
+fn is_staged_prefetch_live(p2p: &crate::P2p, f: &super::PrefetchedStagedInFlight) -> bool {
+    let Some(peer) = p2p.get_ready_peer(&f.peer_id) else {
+        return false;
+    };
+    if peer.connected_since > f.time {
+        return false;
+    }
+    if f.is_streaming {
+        let stream = &peer.channels.streaming_rpc;
+        stream.pending_local_rpc_id() == Some(f.rpc_id)
+            && stream
+                .pending_local_rpc()
+                .is_some_and(|r| r.staged_ledger_block_hash() == &f.block_hash)
+    } else {
+        matches!(
+            peer.channels.unanswered_rpc(f.rpc_id),
+            Some(P2pRpcRequest::StagedLedgerAuxAndPendingCoinbasesAtBlock(hash)) if hash == &f.block_hash
+        )
+    }
 }
 
 fn snarked_prefetch_keep_hashes(

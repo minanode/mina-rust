@@ -114,6 +114,7 @@ fn a_ledger_recovery_keeps_which_peers_were_asked_early() {
         block_hash: root.clone(),
         peer_id: peer,
         rpc_id: 1,
+        is_streaming: false,
     };
     run(&mut state, early, at(0));
     let recovery = TransitionFrontierAction::LedgerRecovery {
@@ -122,7 +123,7 @@ fn a_ledger_recovery_keeps_which_peers_were_asked_early() {
     };
     run(&mut state, recovery, at(20));
     let prefetch = &state.transition_frontier.prefetch;
-    assert!(prefetch.staged_parts_in_flight.is_none());
+    assert!(prefetch.staged_parts_in_flight.is_empty());
     assert!(!prefetch.may_ask_staged_early(&peer, &root, at(50)));
 }
 
