@@ -216,6 +216,11 @@ Get detailed information about connected peers.
   {RpcPeers}
 </CodeBlock>
 
+`agent_version` is the agent version from the peer's last libp2p Identify
+message, for example `mina-rust/0.24.0`. It is at most 128 bytes long. The peer
+chooses the text and nothing checks it. It is `null` if the node has no such
+message, as for a WebRTC peer, or if the message had no agent version.
+
 For the complete response structure, see
 [`RpcPeerInfo`](https://o1-labs.github.io/mina-rust/api-docs/node/rpc/struct.RpcPeerInfo.html)
 in the Rust API documentation.
