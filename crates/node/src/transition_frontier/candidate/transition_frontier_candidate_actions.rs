@@ -7,7 +7,10 @@ use mina_p2p_messages::v2::StateHash;
 use mina_snark::block_verify::SnarkBlockVerifyError;
 use serde::{Deserialize, Serialize};
 
-use crate::{p2p::PeerId, snark::block_verify::SnarkBlockVerifyId};
+use crate::{
+    p2p::{channels::rpc::P2pRpcRequest, PeerId},
+    snark::block_verify::SnarkBlockVerifyId,
+};
 
 pub type TransitionFrontierCandidateActionWithMeta =
     redux::ActionWithMeta<TransitionFrontierCandidateAction>;
@@ -155,9 +158,12 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierCandidateActio
                 };
                 candidate.block.hash() == hash
                     && !candidate.chain_proof_asked.contains(peer_id)
-                    && p2p
-                        .get_ready_peer(peer_id)
-                        .is_some_and(|p| p.channels.rpc.can_send_request())
+                    // As for the request itself: the peer counts as asked
+                    // from here on, so it has to go out.
+                    && p2p.get_ready_peer(peer_id).is_some_and(|p| {
+                        p.channels
+                            .can_send_rpc(&P2pRpcRequest::BestTipWithProof)
+                    })
                     && p2p.is_best_tip_request_within_budget(peer_id, time)
             }
             TransitionFrontierCandidateAction::Prune => {
