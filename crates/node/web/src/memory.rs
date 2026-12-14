@@ -1,7 +1,7 @@
 //! Heap accounting for the web node (WN-MEM).
 //!
 //! A WASM linear memory only grows: `memory.grow` has no inverse, so the size
-//! the browser reports is the allocator's high-water mark, not the node's
+//! the browser reports is the most the node has needed or reserved, not its
 //! live data. This wraps the standard allocator (dlmalloc on
 //! `wasm32-unknown-unknown`) with two counters, live and peak requested bytes,
 //! so a soak can tell growing live data from a high-water mark raised by a
@@ -75,6 +75,31 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
+/// How much memory [`reserve`] asks for. A first sync takes the memory to
+/// about 650 MiB on devnet and 870 MiB on mainnet. A node that needs more than
+/// this still grows its memory later.
+const RESERVED: usize = 1 << 30;
+
+/// Grows the linear memory once, before there are other threads, so that it
+/// seldom has to grow while they run. After one thread grows it, Chrome can
+/// check an access by another thread against the old size. If that thread is
+/// handed an object in the new part just then, an atomic access, a bulk copy or
+/// a bulk fill can trap with "memory access out of bounds", and the node stops.
+/// If the browser refuses to grow it this much, the memory grows bit by bit, as
+/// it did before.
+pub fn reserve() {
+    let Ok(layout) = Layout::from_size_align(RESERVED, 16) else {
+        return;
+    };
+    // SAFETY: the size isn't zero, and the block is freed unused.
+    unsafe {
+        let p = System.alloc(layout);
+        if !p.is_null() {
+            System.dealloc(p, layout);
+        }
+    }
+}
+
 /// What `memory_stats()` returns.
 #[derive(Serialize)]
 pub struct MemoryStats {
@@ -82,8 +107,8 @@ pub struct MemoryStats {
     pub live_bytes: usize,
     /// The most `live_bytes` has been since the module started.
     pub peak_live_bytes: usize,
-    /// The size of the linear memory: the allocator's high-water mark plus
-    /// static data and the main thread's stack. It never shrinks.
+    /// The size of the linear memory. It never shrinks, and [`reserve`] makes
+    /// it larger than the node needs at first.
     pub wasm_bytes: usize,
 }
 
