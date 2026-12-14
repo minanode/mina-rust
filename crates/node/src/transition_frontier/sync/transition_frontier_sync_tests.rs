@@ -59,6 +59,9 @@ mod reconstruct_reject_sync_tests;
 #[path = "staged_split_sync_tests.rs"]
 mod staged_split_sync_tests;
 
+#[path = "prefetch_liveness_tests.rs"]
+mod prefetch_liveness_tests;
+
 #[path = "staged_split_reconstruct_sync_tests.rs"]
 mod staged_split_reconstruct_sync_tests;
 

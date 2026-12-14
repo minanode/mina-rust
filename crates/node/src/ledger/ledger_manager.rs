@@ -157,6 +157,13 @@ pub(super) enum LedgerRequest {
     PersistInsert {
         insert: PersistInsert,
     },
+    /// Pre-verify zkApp proofs for tail catch-up blocks against the root
+    /// staged ledger's verification keys on Rayon so `verified_proofs::NODE`
+    /// is warm before those blocks reach `block_apply`.
+    PreverifyTailZkapps {
+        root_staged_hashes: v2::MinaBaseStagedLedgerHashStableV1,
+        blocks: Vec<mina_core::block::ArcBlockWithHash>,
+    },
     /// PC1: the proofs this thread holds.
     /// expected response: `ProofMemory`
     ProofMemory,
@@ -770,6 +777,30 @@ impl LedgerRequest {
             LedgerRequest::PersistInsert { insert } => {
                 LedgerResponse::PersistInserted(ledger_ctx.persist_insert(insert))
             }
+            LedgerRequest::PreverifyTailZkapps {
+                root_staged_hashes,
+                blocks,
+            } => {
+                if can_check_proofs_early() {
+                    let (work_batches, zkapp_batches) =
+                        ledger_ctx.extract_tail_preverify_batches(&root_staged_hashes, &blocks);
+                    for pairs in work_batches {
+                        rayon::spawn(move || {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _ = ledger::verifier::Verifier.verify_transaction_snarks(pairs);
+                            }));
+                        });
+                    }
+                    for cmds in zkapp_batches {
+                        rayon::spawn(move || {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _ = ledger::verifier::Verifier.verify_commands(cmds, None);
+                            }));
+                        });
+                    }
+                }
+                LedgerResponse::Success
+            }
             LedgerRequest::ProofMemory => {
                 LedgerResponse::ProofMemory(Box::new(ledger_ctx.proof_memory()))
             }
@@ -820,6 +851,13 @@ impl SyncAccountsSharedState {
             set.clear();
         }
     }
+}
+
+/// Whether proofs can be checked ahead of their turn: the worker pool needs a
+/// thread to spare. In a browser with two cores it has one thread in all, and
+/// a long check there holds up the accounts of the ledgers being synced.
+pub(crate) fn can_check_proofs_early() -> bool {
+    thread::is_rayon_pool_ready() && rayon::current_num_threads() > 1
 }
 
 pub struct LedgerManager {
@@ -919,7 +957,11 @@ impl LedgerManager {
         }
     }
 
-    pub fn preconvert_block_diff(&self, block: mina_core::block::ArcBlockWithHash) {
+    pub fn preconvert_block_diff(
+        &self,
+        block: mina_core::block::ArcBlockWithHash,
+        preverify_works: bool,
+    ) {
         if !mina_core::thread::is_rayon_pool_ready() {
             return;
         }
@@ -935,9 +977,50 @@ impl LedgerManager {
             else {
                 return;
             };
+            let works_to_verify = if preverify_works && can_check_proofs_early() {
+                let pairs: Vec<(
+                    ledger::scan_state::scan_state::transaction_snark::LedgerProof,
+                    ledger::scan_state::scan_state::transaction_snark::SokMessage,
+                )> = diff
+                    .completed_works()
+                    .into_iter()
+                    .flat_map(|work| {
+                        let msg =
+                            ledger::scan_state::scan_state::transaction_snark::SokMessage::create(
+                                work.fee,
+                                work.prover,
+                            );
+                        work.proofs
+                            .into_iter()
+                            .map(move |proof| (proof, msg.clone()))
+                    })
+                    .collect();
+                Some(pairs)
+            } else {
+                None
+            };
             if let Ok(mut guard) = cache.lock() {
                 guard.insert(generation, &block, est_bytes, diff);
             }
+            if let Some(pairs) = works_to_verify.filter(|p| !p.is_empty()) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = ledger::verifier::Verifier.verify_transaction_snarks(pairs);
+                }));
+            }
+        });
+    }
+
+    pub fn preverify_tail_zkapps(
+        &self,
+        root_staged_hashes: v2::MinaBaseStagedLedgerHashStableV1,
+        blocks: Vec<mina_core::block::ArcBlockWithHash>,
+    ) {
+        if !can_check_proofs_early() || blocks.is_empty() {
+            return;
+        }
+        self.call(LedgerRequest::PreverifyTailZkapps {
+            root_staged_hashes,
+            blocks,
         });
     }
 

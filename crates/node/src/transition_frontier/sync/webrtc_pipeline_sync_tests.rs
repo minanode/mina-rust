@@ -290,6 +290,41 @@ fn a_webrtc_request_times_out_on_silence_and_drops_the_peer_at_the_ceiling() {
     assert!(timeout.is_enabled(&libp2p, at(8)));
 }
 
+/// The speed that decides whether the staged ledger is asked for early
+/// counts the staking ledger's accounts from WebRTC peers only. A native node
+/// doesn't use it.
+#[test]
+fn only_staking_accounts_from_webrtc_peers_measure_the_link() {
+    let measured = |is_libp2p: bool, is_staking: bool| {
+        let (mut state, peer) = node(is_libp2p, 2);
+        if !is_staking {
+            let TransitionFrontierSyncState::StakingLedgerPending(sub) =
+                state.transition_frontier.sync.clone()
+            else {
+                unreachable!()
+            };
+            state.transition_frontier.sync = TransitionFrontierSyncState::RootLedgerPending(sub);
+        }
+        let empty = format!("{:?}", state.transition_frontier.prefetch.accounts_speed);
+        crate::reducer(
+            &mut state,
+            &ActionMeta::zero_custom(at(10)).with_action(
+                SnarkedAction::ChildAccountsReceived {
+                    address: LedgerAddress::first(29),
+                    accounts: vec![],
+                    sender: peer,
+                }
+                .into(),
+            ),
+            &mut Dispatcher::new(),
+        );
+        format!("{:?}", state.transition_frontier.prefetch.accounts_speed) != empty
+    };
+    assert!(measured(false, true));
+    assert!(!measured(true, true));
+    assert!(!measured(false, false));
+}
+
 /// Blocks between the root and the best tip go to a WebRTC peer five at a
 /// time too, each starting its attempt only when the request can go; a
 /// libp2p peer takes one.

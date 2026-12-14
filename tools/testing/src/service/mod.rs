@@ -489,8 +489,8 @@ impl P2pServiceWebrtc for NodeTestingService {
         P2pServiceWebrtc::peers(&mut self.real)
     }
 
-    fn outgoing_init(&mut self, peer_id: PeerId) {
-        P2pServiceWebrtc::outgoing_init(&mut self.real, peer_id)
+    fn outgoing_init(&mut self, peer_id: PeerId, to_relay: bool) {
+        P2pServiceWebrtc::outgoing_init(&mut self.real, peer_id, to_relay)
     }
 
     fn incoming_init(&mut self, peer_id: PeerId, offer: webrtc::Offer) {

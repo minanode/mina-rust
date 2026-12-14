@@ -51,6 +51,10 @@ impl TransitionFrontierSyncState {
                 Self::StakingLedgerPending(substate)
                 | Self::NextEpochLedgerPending(substate)
                 | Self::RootLedgerPending(substate) => {
+                    let old_staged_root = substate
+                        .ledger
+                        .staged()
+                        .map(|s| s.target().staged.block_hash.clone());
                     substate.time = meta.time();
                     substate.blocks_inbetween.clone_from(blocks_inbetween);
                     let old_root_block =
@@ -96,22 +100,25 @@ impl TransitionFrontierSyncState {
                         return;
                     };
 
-                    let Some((substate, new_target)) = new_target else {
-                        return;
-                    };
-                    let new_target_kind = new_target.kind;
-                    substate.ledger =
-                        TransitionFrontierSyncLedgerSnarkedState::pending(meta.time(), new_target)
-                            .into();
-                    *state = match new_target_kind {
-                        SyncLedgerTargetKind::StakingEpoch => {
-                            Self::StakingLedgerPending(substate.clone())
-                        }
-                        SyncLedgerTargetKind::NextEpoch => {
-                            Self::NextEpochLedgerPending(substate.clone())
-                        }
-                        SyncLedgerTargetKind::Root => Self::RootLedgerPending(substate.clone()),
-                    };
+                    if let Some((substate, new_target)) = new_target {
+                        let new_target_kind = new_target.kind;
+                        substate.ledger = TransitionFrontierSyncLedgerSnarkedState::pending(
+                            meta.time(),
+                            new_target,
+                        )
+                        .into();
+                        *state = match new_target_kind {
+                            SyncLedgerTargetKind::StakingEpoch => {
+                                Self::StakingLedgerPending(substate.clone())
+                            }
+                            SyncLedgerTargetKind::NextEpoch => {
+                                Self::NextEpochLedgerPending(substate.clone())
+                            }
+                            SyncLedgerTargetKind::Root => Self::RootLedgerPending(substate.clone()),
+                        };
+                    }
+                    let (dispatcher, global) = state_context.into_dispatcher_and_state();
+                    cancel_discarded_staged_streams(dispatcher, global, old_staged_root);
                 }
                 Self::BlocksPending {
                     chain,
@@ -409,10 +416,15 @@ impl TransitionFrontierSyncState {
                 let Self::RootLedgerPending(substate) = state else {
                     return;
                 };
+                let old_staged_root = substate
+                    .ledger
+                    .staged()
+                    .map(|s| s.target().staged.block_hash.clone());
                 substate.retarget_root_ledger(meta.time());
 
                 // Dispatch
-                let dispatcher = state_context.into_dispatcher();
+                let (dispatcher, global) = state_context.into_dispatcher_and_state();
+                cancel_discarded_staged_streams(dispatcher, global, old_staged_root);
                 dispatcher.push(TransitionFrontierSyncLedgerStagedAction::PartsFetchPending);
                 dispatcher.push(TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchInit);
             }
@@ -743,6 +755,43 @@ impl TransitionFrontierSyncState {
             } => {
                 *state = restore_chain(meta.time(), root, blocks, needed_protocol_states);
             }
+        }
+    }
+}
+
+/// Release the streams owned by the old staged target. A direct extension
+/// can keep fetching that target and apply the later roots after reconstruction.
+fn cancel_discarded_staged_streams(
+    dispatcher: &mut redux::Dispatcher<crate::Action, crate::State>,
+    state: &crate::State,
+    old_root: Option<StateHash>,
+) {
+    use crate::p2p::channels::streaming_rpc::P2pChannelsStreamingRpcAction;
+
+    let Some(old_root) = old_root else { return };
+    if state
+        .transition_frontier
+        .sync
+        .ledger()
+        .and_then(|l| l.staged())
+        .is_some_and(|s| s.target().staged.block_hash == old_root)
+    {
+        return;
+    }
+    for (peer_id, peer) in state.p2p.ready_peers_iter() {
+        let stream = &peer.channels.streaming_rpc;
+        let Some(id) = stream.pending_local_rpc_id() else {
+            continue;
+        };
+        if peer.channels.staged_ledger_from_last
+            && stream
+                .pending_local_rpc()
+                .is_some_and(|request| request.staged_ledger_block_hash() == &old_root)
+        {
+            dispatcher.push(P2pChannelsStreamingRpcAction::RequestCancel {
+                peer_id: *peer_id,
+                id,
+            });
         }
     }
 }

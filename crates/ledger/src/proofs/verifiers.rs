@@ -718,6 +718,25 @@ fn zkapp_index_template(log2_size: u64) -> Arc<VerifierIndex<Fq>> {
         .clone()
 }
 
+/// Warm the wrap-curve (`Fq` / Pallas) SRS, Lagrange bases, and zkApp verifier
+/// index templates (`2^13`, `2^14`, `2^15`) in parallel on Rayon so the first
+/// zkApp verification does not stall the ledger thread (~4 s in WASM).
+pub fn warm_zkapp_verifier_srs_parallel() {
+    use rayon::prelude::*;
+
+    if mina_core::thread::is_rayon_pool_ready() {
+        let _ = crate::verifier::get_srs_parallel::<Fq>();
+        [13u64, 14, 15].into_par_iter().for_each(|log2_size| {
+            let _ = zkapp_index_template(log2_size);
+        });
+    } else {
+        let _ = crate::verifier::get_srs::<Fq>();
+        for log2_size in [13u64, 14, 15] {
+            let _ = zkapp_index_template(log2_size);
+        }
+    }
+}
+
 /// <https://github.com/MinaProtocol/mina/blob/bfd1009abdbee78979ff0343cc73a3480e862f58/src/lib/pickles/side_loaded_verification_key.ml#L206>
 fn make_zkapp_index_template(log2_size: u64) -> VerifierIndex<Fq> {
     use ark_ec::AffineRepr as _;

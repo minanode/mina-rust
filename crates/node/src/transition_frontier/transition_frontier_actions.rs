@@ -75,6 +75,7 @@ pub enum TransitionFrontierAction {
         block_hash: StateHash,
         peer_id: crate::p2p::PeerId,
         rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+        is_streaming: bool,
     },
     #[action_event(level = debug)]
     #[from(ignore)]
@@ -218,10 +219,8 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierAction {
                 .transition_frontier
                 .prefetch
                 .staged_parts_in_flight
-                .as_ref()
-                .is_some_and(|in_flight| {
-                    in_flight.peer_id == *peer_id && in_flight.rpc_id == *rpc_id
-                }),
+                .iter()
+                .any(|in_flight| in_flight.peer_id == *peer_id && in_flight.rpc_id == *rpc_id),
             TransitionFrontierAction::PrefetchBlockPending { .. } => matches!(
                 state.transition_frontier.sync,
                 TransitionFrontierSyncState::StakingLedgerPending(_)

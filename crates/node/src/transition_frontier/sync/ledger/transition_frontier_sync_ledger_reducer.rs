@@ -89,8 +89,19 @@ impl TransitionFrontierSyncLedgerState {
                     ..
                 } = &mut s
                 {
-                    if let Some((peer_id, parts, prevalidated)) = adoption.staged_parts_ready {
-                        if let Some((expected_hash, cell)) = prevalidated {
+                    if let Some(ready) = adoption.staged_parts_ready {
+                        let peer_id = ready.peer_id;
+                        let parts = ready.parts;
+                        for (partner_peer, partner_rpc_id, partner_time) in ready.partner_peers {
+                            attempts.insert(
+                                partner_peer,
+                                super::staged::PeerStagedLedgerPartsFetchState::Pending {
+                                    time: partner_time,
+                                    rpc_id: partner_rpc_id,
+                                },
+                            );
+                        }
+                        if let Some((expected_hash, cell)) = ready.prevalidated {
                             if expected_hash == staged_target.staged.hashes {
                                 match cell.get() {
                                     Some(Ok(valid)) => {
@@ -132,14 +143,16 @@ impl TransitionFrontierSyncLedgerState {
                             );
                             ready_dispatch = Some((peer_id, parts));
                         }
-                    } else if let Some(in_flight) = adoption.staged_parts_in_flight {
-                        attempts.insert(
-                            in_flight.peer_id,
-                            super::staged::PeerStagedLedgerPartsFetchState::Pending {
-                                time: in_flight.time,
-                                rpc_id: in_flight.rpc_id,
-                            },
-                        );
+                    } else if !adoption.staged_parts_in_flight.is_empty() {
+                        for in_flight in adoption.staged_parts_in_flight {
+                            attempts.insert(
+                                in_flight.peer_id,
+                                super::staged::PeerStagedLedgerPartsFetchState::Pending {
+                                    time: in_flight.time,
+                                    rpc_id: in_flight.rpc_id,
+                                },
+                            );
+                        }
                     }
                 }
                 *state = Self::Staged(s);

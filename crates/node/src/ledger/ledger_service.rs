@@ -2232,6 +2232,119 @@ impl LedgerCtx {
         Ok((staged_ledger_hash, result))
     }
 
+    /// Extract completed-work proofs and verifiable zkApp commands from tail
+    /// blocks using the root staged ledger's verification keys so Rayon can
+    /// pre-verify them into `verified_proofs::NODE` while earlier blocks apply.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn extract_tail_preverify_batches(
+        &mut self,
+        root_staged_hashes: &MinaBaseStagedLedgerHashStableV1,
+        blocks: &[ArcBlockWithHash],
+    ) -> (
+        Vec<
+            Vec<(
+                ledger::scan_state::scan_state::transaction_snark::LedgerProof,
+                ledger::scan_state::scan_state::transaction_snark::SokMessage,
+            )>,
+        >,
+        Vec<
+            Vec<
+                ledger::scan_state::transaction_logic::WithStatus<
+                    ledger::scan_state::transaction_logic::verifiable::UserCommand,
+                >,
+            >,
+        >,
+    ) {
+        use ledger::scan_state::{
+            scan_state::transaction_snark::{LedgerProof, SokMessage},
+            transaction_logic::{
+                zkapp_command::{
+                    from_applied_sequence::{self, FromAppliedSequence},
+                    MaybeWithStatus,
+                },
+                TransactionStatus, UserCommand, WithStatus,
+            },
+        };
+
+        let ledger = self
+            .staged_ledger_mut(root_staged_hashes)
+            .map(|sl| sl.ledger_ref().clone());
+
+        let mut work_batches = Vec::new();
+        let mut zkapp_batches = Vec::new();
+        let last_idx = blocks.len().saturating_sub(1);
+        for (idx, block) in blocks.iter().enumerate() {
+            let Ok(diff) = Diff::try_from(&block.body().staged_ledger_diff) else {
+                continue;
+            };
+            // Earlier tail blocks already pre-verify completed works via
+            // `preconvert_block_diff`; only the tip block arrives via
+            // `BestTipUpdate` without going through block fetch/prefetch.
+            if idx == last_idx {
+                let pairs: Vec<(LedgerProof, SokMessage)> = diff
+                    .completed_works()
+                    .into_iter()
+                    .flat_map(|work| {
+                        let msg = SokMessage::create(work.fee, work.prover);
+                        work.proofs
+                            .into_iter()
+                            .map(move |proof| (proof, msg.clone()))
+                    })
+                    .collect();
+                if !pairs.is_empty() {
+                    work_batches.push(pairs);
+                }
+            }
+            let Some(ledger) = ledger.as_ref() else {
+                continue;
+            };
+            let zkapp_cmds: Vec<WithStatus<UserCommand>> = diff
+                .commands()
+                .into_iter()
+                .filter(|c| {
+                    matches!(c.data, UserCommand::ZkAppCommand(_))
+                        && !matches!(c.status, TransactionStatus::Failed(_))
+                })
+                .collect();
+            if zkapp_cmds.is_empty() {
+                continue;
+            }
+            let batch_input: Vec<MaybeWithStatus<UserCommand>> = zkapp_cmds
+                .iter()
+                .cloned()
+                .map(MaybeWithStatus::from)
+                .collect();
+            let verifiable = match UserCommand::to_all_verifiable::<FromAppliedSequence, _>(
+                batch_input,
+                |account_ids| {
+                    let cache = UserCommand::load_vks_from_ledger(account_ids, ledger);
+                    from_applied_sequence::Cache::new(cache)
+                },
+            ) {
+                Ok(cs) => cs.into_iter().map(WithStatus::from).collect::<Vec<_>>(),
+                Err(_) => {
+                    let mut individual = Vec::new();
+                    for cmd in zkapp_cmds {
+                        if let Ok(cs) = UserCommand::to_all_verifiable::<FromAppliedSequence, _>(
+                            vec![MaybeWithStatus::from(cmd)],
+                            |account_ids| {
+                                let cache = UserCommand::load_vks_from_ledger(account_ids, ledger);
+                                from_applied_sequence::Cache::new(cache)
+                            },
+                        ) {
+                            individual.extend(cs.into_iter().map(WithStatus::from));
+                        }
+                    }
+                    individual
+                }
+            };
+            if !verifiable.is_empty() {
+                zkapp_batches.push(verifiable);
+            }
+        }
+        (work_batches, zkapp_batches)
+    }
+
     pub fn block_apply(
         &mut self,
         block: ArcBlockWithHash,
@@ -2267,6 +2380,11 @@ impl LedgerCtx {
             pred_staged_ledger_hash = pred_block.merkle_root_hash().to_string(),
             staged_ledger_hash = block.merkle_root_hash().to_string(),
         );
+        let preconverted_diff = self
+            .preconverted_diffs
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.take(&block));
         if body_validated {
             self.send_event(LedgerEvent::Verification(
                 crate::verification::VerificationUpdate::Body {
@@ -2313,12 +2431,7 @@ impl LedgerCtx {
             .map_err(error_to_string)?;
         let supercharge_coinbase = consensus_state.supercharge_coinbase;
 
-        let diff: Diff = match self
-            .preconverted_diffs
-            .lock()
-            .ok()
-            .and_then(|mut cache| cache.take(&block))
-        {
+        let diff: Diff = match preconverted_diff {
             Some(diff) => diff,
             None => (&block.body().staged_ledger_diff)
                 .try_into()
@@ -3698,9 +3811,21 @@ pub trait LedgerService: redux::Service {
         }
     }
 
-    fn preconvert_block_diff(&self, block: ArcBlockWithHash) {
+    fn preconvert_block_diff(&self, block: ArcBlockWithHash, preverify_works: bool) {
         if !self.force_sync_calls() {
-            self.ledger_manager().preconvert_block_diff(block);
+            self.ledger_manager()
+                .preconvert_block_diff(block, preverify_works);
+        }
+    }
+
+    fn preverify_tail_zkapps(
+        &self,
+        root_staged_hashes: MinaBaseStagedLedgerHashStableV1,
+        blocks: Vec<ArcBlockWithHash>,
+    ) {
+        if !self.force_sync_calls() && !blocks.is_empty() {
+            self.ledger_manager()
+                .preverify_tail_zkapps(root_staged_hashes, blocks);
         }
     }
 

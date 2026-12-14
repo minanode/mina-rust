@@ -82,6 +82,7 @@ pub struct PrefetchedStagedInFlight {
     pub peer_id: crate::p2p::PeerId,
     pub rpc_id: crate::p2p::channels::rpc::P2pRpcId,
     pub time: redux::Timestamp,
+    pub is_streaming: bool,
 }
 
 pub type PrevalidatedStagedPartsCell = std::sync::Arc<
@@ -239,9 +240,11 @@ impl SnarkedLedgerPrefetch {
     }
 }
 
-fn estimate_prefetched_accounts_bytes(
+/// The size of `accounts` as a peer sends them. `None` if they can't be
+/// encoded.
+fn encoded_accounts_bytes(
     accounts: &[mina_p2p_messages::v2::MinaBaseAccountBinableArgStableV2],
-) -> usize {
+) -> Option<usize> {
     use mina_p2p_messages::binprot::BinProtWrite;
 
     struct CountingWriter(usize);
@@ -258,32 +261,103 @@ fn estimate_prefetched_accounts_bytes(
 
     let mut counter = CountingWriter(0);
     for account in accounts {
-        if account.binprot_write(&mut counter).is_err() {
-            return MAX_PREFETCH_ACCT_READY_BYTES.saturating_add(1);
-        }
+        account.binprot_write(&mut counter).ok()?;
     }
-    counter
-        .0
-        .saturating_add(accounts.len().saturating_mul(std::mem::size_of::<
-            mina_p2p_messages::v2::MinaBaseAccountBinableArgStableV2,
-        >()))
+    Some(counter.0)
+}
+
+fn estimate_prefetched_accounts_bytes(
+    accounts: &[mina_p2p_messages::v2::MinaBaseAccountBinableArgStableV2],
+) -> usize {
+    let Some(encoded) = encoded_accounts_bytes(accounts) else {
+        return MAX_PREFETCH_ACCT_READY_BYTES.saturating_add(1);
+    };
+    encoded.saturating_add(accounts.len().saturating_mul(std::mem::size_of::<
+        mina_p2p_messages::v2::MinaBaseAccountBinableArgStableV2,
+    >()))
+}
+
+/// The staged ledger is asked for early over WebRTC only if the staking
+/// ledger's accounts come at least this fast, in bytes a second (24 Mbit/s).
+/// The ledgers fill a slower link by themselves, so an early start saves
+/// nothing there. And a new best tip moves the root and throws away what
+/// came of the staged ledger: a slow link could start over with each block.
+pub const EARLY_STAGED_MIN_SPEED: u64 = 3_000_000;
+/// How long the accounts' speed is measured for at least.
+pub const EARLY_STAGED_SPEED_SAMPLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How fast the staking ledger's accounts come from WebRTC peers. It counts
+/// bytes, as the number of accounts says little: a ledger's first accounts
+/// are much smaller than its later ones.
+#[derive(Debug, Clone, Default)]
+pub struct AccountsSpeed {
+    /// When the first accounts came. They aren't counted: how long they took
+    /// is not known.
+    since: Option<redux::Timestamp>,
+    bytes: u64,
+    /// Whether they came at [`EARLY_STAGED_MIN_SPEED`]. Nothing is counted
+    /// from then on.
+    is_fast: bool,
+}
+
+impl AccountsSpeed {
+    pub fn is_fast(&self) -> bool {
+        self.is_fast
+    }
+
+    /// Counts `accounts`, which came at `now`.
+    pub fn received(
+        &mut self,
+        accounts: &[mina_p2p_messages::v2::MinaBaseAccountBinableArgStableV2],
+        now: redux::Timestamp,
+    ) {
+        if self.is_fast {
+            return;
+        }
+        let Some(since) = self.since else {
+            self.since = Some(now);
+            return;
+        };
+        let bytes = encoded_accounts_bytes(accounts).unwrap_or_default();
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        let elapsed = now.checked_sub(since).unwrap_or_default();
+        self.is_fast = elapsed >= EARLY_STAGED_SPEED_SAMPLE
+            && u128::from(self.bytes).saturating_mul(1000)
+                >= u128::from(EARLY_STAGED_MIN_SPEED).saturating_mul(elapsed.as_millis());
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefetchedStagedPartsReady {
+    pub block_hash: StateHash,
+    pub peer_id: crate::p2p::PeerId,
+    /// Partner peers whose concurrent STAGED-SPLIT streams contributed to this
+    /// combined response, preserved through adoption so a combined validation
+    /// or reconstruction failure does not falsely penalize either relay.
+    pub partner_peers: Vec<(
+        crate::p2p::PeerId,
+        crate::p2p::channels::rpc::P2pRpcId,
+        redux::Timestamp,
+    )>,
+    pub parts: std::sync::Arc<crate::p2p::channels::rpc::StagedLedgerAuxAndPendingCoinbases>,
+    pub prevalidated: Option<(
+        mina_p2p_messages::v2::MinaBaseStagedLedgerHashStableV1,
+        PrevalidatedStagedPartsCell,
+    )>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TransitionFrontierPrefetchState {
-    pub staged_parts_in_flight: Option<PrefetchedStagedInFlight>,
-    pub staged_parts_ready: Option<(
-        StateHash,
-        crate::p2p::PeerId,
-        std::sync::Arc<crate::p2p::channels::rpc::StagedLedgerAuxAndPendingCoinbases>,
-        Option<(
-            mina_p2p_messages::v2::MinaBaseStagedLedgerHashStableV1,
-            PrevalidatedStagedPartsCell,
-        )>,
-    )>,
-    /// Which root's staged parts each peer was last asked for early, and
-    /// when ([`Self::may_ask_staged_early`]).
+    pub staged_parts_in_flight: Vec<PrefetchedStagedInFlight>,
+    pub staged_parts_ready: Option<PrefetchedStagedPartsReady>,
+    /// Which root's staged parts each libp2p peer was last asked for early,
+    /// and when ([`Self::may_ask_staged_early`]).
     pub staged_asked_peers: BTreeMap<crate::p2p::PeerId, (StateHash, redux::Timestamp)>,
+    /// Whether the link is fast enough to ask WebRTC peers for staged parts
+    /// early.
+    pub accounts_speed: AccountsSpeed,
+    /// When a WebRTC peer's early stream of staged parts last failed.
+    pub staged_failed_peers: BTreeMap<crate::p2p::PeerId, redux::Timestamp>,
     pub blocks_in_flight: BTreeMap<
         StateHash,
         (
@@ -383,6 +457,17 @@ impl TransitionFrontierPrefetchState {
         self.snarked_rpc_index.retain(|_, (h, _)| keep.contains(h));
     }
 
+    pub fn has_staged_rpc(
+        &self,
+        peer_id: crate::p2p::PeerId,
+        rpc_id: crate::p2p::channels::rpc::P2pRpcId,
+        is_streaming: bool,
+    ) -> bool {
+        self.staged_parts_in_flight
+            .iter()
+            .any(|f| f.is_streaming == is_streaming && f.peer_id == peer_id && f.rpc_id == rpc_id)
+    }
+
     pub fn has_snarked_rpc(
         &self,
         peer_id: crate::p2p::PeerId,
@@ -396,15 +481,8 @@ impl TransitionFrontierPrefetchState {
 /// `BlocksPending`.
 #[derive(Default)]
 pub struct PrefetchedSyncAdoption {
-    pub staged_parts_ready: Option<(
-        crate::p2p::PeerId,
-        std::sync::Arc<crate::p2p::channels::rpc::StagedLedgerAuxAndPendingCoinbases>,
-        Option<(
-            mina_p2p_messages::v2::MinaBaseStagedLedgerHashStableV1,
-            PrevalidatedStagedPartsCell,
-        )>,
-    )>,
-    pub staged_parts_in_flight: Option<PrefetchedStagedInFlight>,
+    pub staged_parts_ready: Option<PrefetchedStagedPartsReady>,
+    pub staged_parts_in_flight: Vec<PrefetchedStagedInFlight>,
     pub blocks_ready: BTreeMap<StateHash, ArcBlockWithHash>,
     pub blocks_in_flight: BTreeMap<
         StateHash,
@@ -904,6 +982,46 @@ mod tests {
     #[test]
     fn a_synced_tip_is_not() {
         assert!(!bootstrapping(Some((false, at(0))), false, at(10)));
+    }
+
+    /// A link is fast once the accounts after the first answer came at
+    /// [`EARLY_STAGED_MIN_SPEED`] for [`EARLY_STAGED_SPEED_SAMPLE`].
+    #[test]
+    fn a_link_is_fast_by_the_bytes_of_the_accounts_it_brings() {
+        use super::{encoded_accounts_bytes, AccountsSpeed, EARLY_STAGED_MIN_SPEED};
+
+        let accounts = [
+            mina_p2p_messages::v2::MinaBaseAccountBinableArgStableV2::from(
+                &ledger::Account::empty(),
+            ),
+        ];
+        let size = encoded_accounts_bytes(&accounts).unwrap() as u64;
+        assert!(size > 0);
+
+        let mut first = AccountsSpeed::default();
+        first.received(&accounts, at(10));
+        assert_eq!((first.since, first.bytes), (Some(at(10)), 0));
+
+        let enough = 2 * EARLY_STAGED_MIN_SPEED - size;
+        let after = |bytes, now| {
+            let mut speed = AccountsSpeed {
+                bytes,
+                ..first.clone()
+            };
+            speed.received(&accounts, at(now));
+            speed
+        };
+        assert!(!after(enough, 11).is_fast(), "too short to tell");
+        assert!(!after(enough - 1, 12).is_fast());
+        assert!(!after(enough, 13).is_fast());
+        let mut fast = after(enough, 12);
+        assert!(fast.is_fast());
+
+        // It stays fast, and nothing more is counted.
+        let bytes = fast.bytes;
+        fast.received(&accounts, at(100));
+        assert!(fast.is_fast());
+        assert_eq!(fast.bytes, bytes);
     }
 
     #[test]

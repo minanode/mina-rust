@@ -32,6 +32,8 @@ extern "C" {
     pub fn update_webrtc_ice_servers(servers: &JsValue) -> Result<()>;
     #[wasm_bindgen(js_name = labelWebrtcConnection)]
     fn label_webrtc_connection(connection: &RtcPeerConnection, peer_id: &str);
+    #[wasm_bindgen(js_name = webrtcConnectionHasTurn)]
+    fn webrtc_connection_has_turn(connection: &RtcPeerConnection) -> bool;
     /// Each open connection's peer, ICE candidate types, round-trip time
     /// and bytes, from the browser's `getStats`: a promise of an array.
     #[wasm_bindgen(js_name = webrtcPeerStats)]
@@ -150,6 +152,33 @@ impl RTCConnection {
                 .set_onicegatheringstatechange(Some(callback.as_ref().unchecked_ref()));
             callback.forget();
             let _ = rx.await;
+        }
+    }
+
+    /// Returns 200 ms after the first candidate that reaches a relay, or once
+    /// gathering is complete. A STUN server that doesn't answer otherwise
+    /// holds gathering up for seconds. With TURN servers configured, only a
+    /// `typ relay` candidate counts: behind some NATs and firewalls it's the
+    /// only one that works.
+    pub async fn wait_for_first_ice_candidate(&self) {
+        const POLL_MS: u32 = 25;
+        // For candidates that arrive right behind the first.
+        const GRACE_POLLS: u32 = 200 / POLL_MS;
+
+        let has_turn = webrtc_connection_has_turn(&self.0);
+        let mut polls_since_ready = 0;
+        while !matches!(self.0.ice_gathering_state(), RtcIceGatheringState::Complete) {
+            let ready = self.0.local_description().is_some_and(|desc| {
+                let sdp = desc.sdp();
+                sdp.contains(" typ relay ") || (!has_turn && sdp.contains(" typ srflx "))
+            });
+            if ready {
+                polls_since_ready += 1;
+                if polls_since_ready >= GRACE_POLLS {
+                    return;
+                }
+            }
+            gloo_timers::future::TimeoutFuture::new(POLL_MS).await;
         }
     }
 
