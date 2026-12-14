@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.24.0] - 2026-12-15
 
 0.24.0 syncs a new node faster, native and in the browser. The web node reserves
-its memory at the start, which avoids a crash during a sync. Every check on
-blocks, ledgers and proofs is the same. See
+its memory at the start, to avoid a crash during a sync. The faster sync makes
+the same checks on ledgers and proofs as before. See
 [the release notes](docs/release/0.24.0.md).
 
 ### Added
@@ -42,16 +42,17 @@ blocks, ledgers and proofs is the same. See
 - **Node**: a new node syncs mainnet from the network in a quarter of the time or
   less on a fast connection. It asks each OCaml peer for up to 16 ledger parts
   at once, fetches the staged ledger and the next blocks early, and hashes
-  ledgers faster. The checks on blocks, ledgers and proofs are the same
+  ledgers faster. The checks on ledgers and proofs are the same
   ([#76](https://github.com/minanode/mina-rust/pull/76),
   [#79](https://github.com/minanode/mina-rust/pull/79))
-- **Node**: checks on block and SNARK proofs use every CPU. They left one free
+- **Node**: a native node's shared thread pool uses every CPU. It left one free
   before. A node that catches up on several blocks checks the last blocks'
   proofs early ([#76](https://github.com/minanode/mina-rust/pull/76),
   [#77](https://github.com/minanode/mina-rust/pull/77))
 - **P2P**: for two minutes after its first peer lookup, a node short of peers
-  repeats the lookup every 5 s, whatever `KADEMLIA_BOOTSTRAP_TIMEOUT` and
-  `KADEMLIA_INITIAL_BOOTSTRAP_TIMEOUT` say. It may dial 8 peers at a time
+  starts another 5 s after the last one ends, whatever
+  `KADEMLIA_BOOTSTRAP_TIMEOUT` and `KADEMLIA_INITIAL_BOOTSTRAP_TIMEOUT` say. It
+  may dial up to 8 new peers at a time
   ([#76](https://github.com/minanode/mina-rust/pull/76))
 - **P2P**: the node sends `mina-rust/<version>` as its libp2p identify agent
   version, in place of `mina`, so a peer can tell which client and release it
