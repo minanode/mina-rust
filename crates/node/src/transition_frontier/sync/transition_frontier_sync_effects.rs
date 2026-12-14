@@ -78,6 +78,9 @@ impl TransitionFrontierSyncAction {
                 // waiting for an eligible peer.
                 try_complete_snarked_ledger_locally(store, prepared_copy);
 
+                // Kick off speculative RootStagedParts & Blocks prefetch before
+                // snarked queries fill all peer slots.
+                store.dispatch(TransitionFrontierAction::PrefetchPoll);
                 // if root snarked ledger changed.
                 store.dispatch(TransitionFrontierSyncLedgerAction::Init);
                 // if root snarked ledger stayed same but root block changed
@@ -103,6 +106,7 @@ impl TransitionFrontierSyncAction {
             // it is the one most likely to be affected by the first `BestTipUpdate`
             // action processed by the state machine.
             TransitionFrontierSyncAction::LedgerStakingPending => {
+                store.dispatch(TransitionFrontierAction::PrefetchPoll);
                 let prepared_copy =
                     prepare_staking_epoch_ledger_for_sync(store, &sync_best_tip(store.state()))
                         .unwrap();
@@ -144,6 +148,7 @@ impl TransitionFrontierSyncAction {
             TransitionFrontierSyncAction::BlocksPending => {
                 if !store.dispatch(TransitionFrontierSyncAction::BlocksSuccess) {
                     store.dispatch(TransitionFrontierSyncAction::BlocksPeersQuery);
+                    store.dispatch(TransitionFrontierSyncAction::BlocksNextApplyInit);
                 }
             }
             TransitionFrontierSyncAction::BlocksPeersQuery => {
@@ -154,7 +159,7 @@ impl TransitionFrontierSyncAction {
                 let mut peer_ids = p2p
                     .ready_peers_iter()
                     .filter(|(id, p)| {
-                        p.channels.can_send_sync_request()
+                        p.channels.can_send_block_request()
                             && store
                                 .state()
                                 .transition_frontier
@@ -184,7 +189,7 @@ impl TransitionFrontierSyncAction {
                     peer_ids.iter().map(|(peer_id, _, _)| {
                         let room = p2p
                             .get_ready_peer(peer_id)
-                            .map_or(0, |p| p.channels.sync_request_room());
+                            .map_or(0, |p| p.channels.block_request_room());
                         (*peer_id, *peer_id, room)
                     }),
                     meta.time(),
@@ -352,6 +357,11 @@ impl TransitionFrontierSyncAction {
                     || super::CATCHUP_BLOCK_VERIFY_TAIL_LENGTH
                         < store.state().transition_frontier.sync.pending_count();
                 let restored = store.state().transition_frontier.persist.is_replaying();
+                let body_validated = store
+                    .state()
+                    .transition_frontier
+                    .prefetch
+                    .is_body_validated(&block);
 
                 store.dispatch(LedgerWriteAction::Init {
                     request: LedgerWriteRequest::BlockApply {
@@ -359,6 +369,7 @@ impl TransitionFrontierSyncAction {
                         pred_block,
                         skip_verification,
                         restored,
+                        body_validated,
                     },
                     on_init: redux::callback!(
                         on_block_next_apply_init(request: LedgerWriteRequest) -> crate::Action {

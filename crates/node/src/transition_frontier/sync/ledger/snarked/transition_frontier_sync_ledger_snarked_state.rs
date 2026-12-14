@@ -35,6 +35,8 @@ pub enum TransitionFrontierSyncLedgerSnarkedState {
         unavailable_peers: BTreeSet<PeerId>,
         #[serde(default)]
         peer_query_errors: BTreeMap<PeerId, Timestamp>,
+        #[serde(default)]
+        confirmed_peers: BTreeSet<PeerId>,
     },
     /// Doing BFS to sync snarked ledger tree.
     MerkleTreeSyncPending {
@@ -57,6 +59,10 @@ pub enum TransitionFrontierSyncLedgerSnarkedState {
         /// Last refusal or invalid answer, shared across all address queries.
         #[serde(default)]
         peer_query_errors: BTreeMap<PeerId, Timestamp>,
+        /// Peers confirmed to serve this ledger hash; high-pipeline OCaml peers
+        /// probe with 1 in-flight request until confirmed.
+        #[serde(default)]
+        confirmed_peers: BTreeSet<PeerId>,
     },
     MerkleTreeSyncSuccess {
         time: Timestamp,
@@ -196,6 +202,15 @@ impl TransitionFrontierSyncLedgerSnarkedState {
         )
     }
 
+    pub fn peer_confirmed(&self, peer_id: &PeerId) -> bool {
+        matches!(
+            self,
+            Self::NumAccountsSuccess { confirmed_peers, .. }
+                | Self::MerkleTreeSyncPending { confirmed_peers, .. }
+                if confirmed_peers.contains(peer_id)
+        )
+    }
+
     pub fn peer_query_retry_ready(&self, peer_id: &PeerId, now: Timestamp) -> bool {
         let errors = match self {
             Self::NumAccountsSuccess {
@@ -224,6 +239,7 @@ impl TransitionFrontierSyncLedgerSnarkedState {
         let Self::MerkleTreeSyncPending {
             pending_addresses,
             peer_query_errors,
+            confirmed_peers,
             ..
         } = self
         else {
@@ -244,6 +260,7 @@ impl TransitionFrontierSyncLedgerSnarkedState {
             error: PeerLedgerQueryError::InvalidResponse,
         };
         peer_query_errors.insert(*sender, now);
+        confirmed_peers.remove(sender);
     }
 
     pub fn is_num_accounts_query_next(&self) -> bool {
@@ -287,6 +304,39 @@ impl TransitionFrontierSyncLedgerSnarkedState {
             .map(|(addr, _)| addr.clone())
     }
 
+    /// Tail stragglers eligible for hedged duplicate queries to other confirmed
+    /// peers once the queue is drained.
+    pub fn sync_address_hedge_iter(
+        &self,
+        now: Timestamp,
+    ) -> impl '_ + Iterator<Item = LedgerAddress> {
+        let pending = match self {
+            Self::MerkleTreeSyncPending {
+                queue,
+                pending_addresses,
+                ..
+            } if queue.is_empty() && pending_addresses.len() <= 96 => pending_addresses,
+            _ => &SYNC_PENDING_EMPTY,
+        };
+        pending
+            .iter()
+            .filter(move |(_, s)| {
+                let n = s.attempts.len();
+                let threshold = match n {
+                    1 => std::time::Duration::from_millis(180),
+                    2 => std::time::Duration::from_millis(400),
+                    _ => return false,
+                };
+                s.attempts.values().all(|attempt| {
+                    matches!(attempt, PeerRpcState::Pending { time, .. }
+                        if now
+                            .checked_sub(*time)
+                            .is_some_and(|d| d >= threshold))
+                })
+            })
+            .map(|(addr, _)| addr.clone())
+    }
+
     /// Addresses that need to be queried but are still not in process
     pub fn sync_address_query_iter(
         &self,
@@ -299,6 +349,54 @@ impl TransitionFrontierSyncLedgerSnarkedState {
         query
             .iter()
             .map(|(address, expected_hash)| (address.clone(), expected_hash.clone()))
+    }
+
+    /// Takes up to `limit` queued addresses to dispatch next, preferring
+    /// shallower `WhatChildHashes` queries before leaf `WhatContents` batches
+    /// so upper Merkle levels finish first and unlock full peer concurrency
+    /// without cloning the entire queue on every `PeersQuery`.
+    pub fn sync_address_query_take(&self, limit: usize) -> Vec<(LedgerAddress, LedgerHash)> {
+        let Self::MerkleTreeSyncPending { queue, .. } = self else {
+            return Vec::new();
+        };
+        if limit == 0 || queue.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(limit.min(queue.len()));
+        for (address, expected_hash) in queue {
+            if super::child_hashes_query_depth(address.length()).is_some() {
+                out.push((address.clone(), expected_hash.clone()));
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        for (address, expected_hash) in queue {
+            if super::child_hashes_query_depth(address.length()).is_none() {
+                out.push((address.clone(), expected_hash.clone()));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the hash of every account subtree is known, so that only
+    /// accounts are left to fetch.
+    pub fn account_subtree_hashes_complete(&self) -> bool {
+        match self {
+            Self::NumAccountsPending { .. } | Self::NumAccountsSuccess { .. } => false,
+            Self::MerkleTreeSyncPending {
+                queue,
+                pending_addresses,
+                ..
+            } => queue
+                .keys()
+                .chain(pending_addresses.keys())
+                .all(|addr| super::child_hashes_query_depth(addr.length()).is_none()),
+            Self::MerkleTreeSyncSuccess { .. } | Self::Success { .. } => true,
+        }
     }
 
     pub fn contains_pending_address_queries(&self) -> bool {

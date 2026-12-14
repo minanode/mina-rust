@@ -59,7 +59,17 @@ impl P2pState {
                 addr,
             } => {
                 let info = *info;
+                let max_sync_requests = p2p_state.config.limits.sync_requests_per_peer();
                 if let Some(peer) = p2p_state.peers.get_mut(&peer_id) {
+                    if crate::channels::rpc::P2pRpcPipeline::is_ocaml_agent(
+                        info.agent_version.as_deref(),
+                    ) {
+                        if let Some(ready) = peer.status.as_ready_mut() {
+                            let pipeline = &mut ready.channels.rpc_pipeline;
+                            pipeline.set_ocaml_peer();
+                            pipeline.cap_libp2p(max_sync_requests);
+                        }
+                    }
                     peer.identify = Some(info.clone());
                     let observed = Some(addr.sock_addr.ip());
                     for listen_addr in &info.listen_addrs {

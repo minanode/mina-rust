@@ -167,6 +167,20 @@ pub struct Node {
     )]
     pub max_peers: usize,
 
+    /// The most sync requests the node keeps waiting with one libp2p peer, 1
+    /// to 40. Lower it if the node drops its peers while it syncs on a slow
+    /// connection. At 1 it asks each libp2p peer one thing at a time and
+    /// fetches nothing early.
+    #[arg(
+        long,
+        env = "MINA_SYNC_REQUESTS_PER_PEER",
+        default_value_t = mina_node::p2p::channels::rpc::DEFAULT_SYNC_REQUESTS_PER_PEER,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=40),
+        value_name = "N",
+        help_heading = "Network"
+    )]
+    pub sync_requests_per_peer: usize,
+
     /// The TCP port for libp2p peer connections.
     #[arg(
         long,
@@ -1424,6 +1438,7 @@ impl Node {
         node_builder.external_addrs(self.libp2p_external_ip.into_iter());
 
         node_builder.p2p_max_peers(self.max_peers);
+        node_builder.p2p_sync_requests_per_peer(self.sync_requests_per_peer);
         node_builder.p2p_webrtc_config(webrtc_config);
         self.seed.then(|| node_builder.p2p_seed_node());
         self.webrtc_sharing_relay

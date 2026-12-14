@@ -35,7 +35,21 @@ pub fn reducer(
             // outstanding RPC to wake either ledger scheduler.
             // LN2: light requests held back past their deadline.
             dispatcher.push(crate::rpc::RpcAction::LightAccountsExpire);
-            dispatcher.push(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
+            let snarked_poll_due = state
+                .transition_frontier
+                .prefetch
+                .last_snarked_timeout_poll_at
+                .is_none_or(|t| {
+                    time.checked_sub(t)
+                        .is_some_and(|d| d >= std::time::Duration::from_millis(25))
+                });
+            if snarked_poll_due {
+                state
+                    .transition_frontier
+                    .prefetch
+                    .last_snarked_timeout_poll_at = Some(time);
+                dispatcher.push(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
+            }
             dispatcher.push(TransitionFrontierSyncLedgerStagedAction::PartsPeerFetchInit);
             dispatcher.push(
                 crate::transition_frontier::sync::TransitionFrontierSyncAction::BlocksPeersQuery,

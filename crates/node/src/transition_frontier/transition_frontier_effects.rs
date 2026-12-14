@@ -290,6 +290,7 @@ pub fn transition_frontier_effects<S: crate::Service>(
             a.effects(&meta, store);
         }
         TransitionFrontierAction::Synced { .. } => {
+            crate::ledger::LedgerService::clear_preconverted_diffs(&store.service);
             // The commit of a restore's replay ends the restore (I5d1),
             // before the chain put, which a restore holds back.
             if store.dispatch(TransitionFrontierPersistAction::ReplayDone) {
@@ -369,6 +370,7 @@ pub fn transition_frontier_effects<S: crate::Service>(
         // The native/web event loop returns the terminal startup error.
         TransitionFrontierAction::GenesisLedgersLoadError { .. } => {}
         TransitionFrontierAction::LedgerRecovery { block_hash, error } => {
+            crate::ledger::LedgerService::clear_preconverted_diffs(&store.service);
             mina_core::error!(meta.time(); kind = "LedgerRecovery",
                 summary = "local ledger failure; frontier quarantined, resync scheduled",
                 block_hash = block_hash.to_string(), error = error);
@@ -377,7 +379,588 @@ pub fn transition_frontier_effects<S: crate::Service>(
             }
         }
         TransitionFrontierAction::SyncFailed { .. } => {
+            crate::ledger::LedgerService::clear_preconverted_diffs(&store.service);
             // TODO(SEC): disconnect/blacklist peers that caused this.
+        }
+        TransitionFrontierAction::PrefetchPoll => {
+            prefetch_poll_effects(&meta, store);
+        }
+        TransitionFrontierAction::PrefetchBlockSuccess { block, .. } => {
+            if store
+                .state()
+                .transition_frontier
+                .prefetch
+                .blocks_ready
+                .contains_key(block.hash())
+            {
+                crate::ledger::LedgerService::preconvert_block_diff(&store.service, block);
+            }
+        }
+        TransitionFrontierAction::PrefetchStagedPartsPending { .. }
+        | TransitionFrontierAction::PrefetchBlockPending { .. }
+        | TransitionFrontierAction::PrefetchBlockError { .. } => {}
+        TransitionFrontierAction::PrefetchStagedPartsSuccess { .. }
+        | TransitionFrontierAction::PrefetchStagedPartsError { .. } => {
+            // The peer's RPC slot is now free to help with snarked ledger sync.
+            store.dispatch(TransitionFrontierSyncLedgerSnarkedAction::PeersQuery);
+        }
+        TransitionFrontierAction::PrefetchSnarkedPending { .. }
+        | TransitionFrontierAction::PrefetchSnarkedAdopt { .. } => {}
+        TransitionFrontierAction::PrefetchSnarkedSuccess { response, .. } => {
+            let need_now = !response.is_child_accounts()
+                || store
+                    .state()
+                    .transition_frontier
+                    .prefetch
+                    .last_poll_at
+                    .is_none_or(|t| {
+                        meta.time()
+                            .checked_sub(t)
+                            .is_some_and(|d| d >= std::time::Duration::from_millis(15))
+                    });
+            if need_now {
+                store.dispatch(TransitionFrontierAction::PrefetchPoll);
+            }
+        }
+        TransitionFrontierAction::PrefetchSnarkedError { .. } => {
+            let need_now = store
+                .state()
+                .transition_frontier
+                .prefetch
+                .last_poll_at
+                .is_none_or(|t| {
+                    meta.time()
+                        .checked_sub(t)
+                        .is_some_and(|d| d >= std::time::Duration::from_millis(15))
+                });
+            if need_now {
+                store.dispatch(TransitionFrontierAction::PrefetchPoll);
+            }
+        }
+    }
+}
+
+fn prefetch_poll_effects<S: crate::Service>(
+    meta: &redux::ActionMeta,
+    store: &mut redux::Store<crate::State, S, crate::Action>,
+) {
+    use crate::p2p::{
+        channels::rpc::{P2pChannelsRpcAction, P2pRpcId, P2pRpcRequest},
+        PeerId,
+    };
+
+    let now = meta.time();
+    let (target_best_tip, root_block, blocks_inbetween, in_staged) = {
+        let sync = &store.state().transition_frontier.sync;
+        let (TransitionFrontierSyncState::StakingLedgerPending(sub)
+        | TransitionFrontierSyncState::NextEpochLedgerPending(sub)
+        | TransitionFrontierSyncState::RootLedgerPending(sub)) = sync
+        else {
+            return;
+        };
+        (
+            sub.best_tip.clone(),
+            sub.root_block.clone(),
+            sub.blocks_inbetween.clone(),
+            sub.ledger.staged().is_some(),
+        )
+    };
+
+    // 1. Speculatively fetch RootStagedParts on 1 idle libp2p peer once we have
+    //    >= 2 ready peers, hiding the ~5-6s single-stream staged download behind
+    //    snarked ledger sync.
+    if !in_staged {
+        let root_hash = root_block.hash().clone();
+        let need_staged = {
+            let pf = &store.state().transition_frontier.prefetch;
+            pf.staged_parts_ready
+                .as_ref()
+                .is_none_or(|(h, _, _, _)| h != &root_hash)
+                && pf
+                    .staged_parts_in_flight
+                    .as_ref()
+                    .is_none_or(|f| f.block_hash != root_hash)
+        };
+        if need_staged {
+            let staged_candidate = store.state().p2p.ready().and_then(|p2p| {
+                if p2p.ready_peers_iter().count() < 2 {
+                    return None;
+                }
+                let tf = &store.state().transition_frontier;
+                let probe_req =
+                    P2pRpcRequest::StagedLedgerAuxAndPendingCoinbasesAtBlock(root_hash.clone());
+                let mut candidates = Vec::new();
+                for (peer_id, peer) in p2p.ready_peers_iter() {
+                    if !p2p.is_libp2p_peer(peer_id) || !peer.channels.can_send_rpc(&probe_req) {
+                        continue;
+                    }
+                    if tf.staged_parts_refusals.contains_key(peer_id)
+                        || !tf.prefetch.may_ask_staged_early(peer_id, &root_hash, now)
+                    {
+                        continue;
+                    }
+                    let has_tip = peer.best_tip.as_ref().is_some_and(|tip| {
+                        tip.hash() == target_best_tip.hash()
+                            || tip.pred_hash() == target_best_tip.hash()
+                            || tip.hash() == target_best_tip.pred_hash()
+                    });
+                    if has_tip {
+                        candidates.push((*peer_id, peer.channels.next_local_rpc_id()));
+                    }
+                }
+                p2p.plan_sync_peers(
+                    candidates
+                        .into_iter()
+                        .map(|(peer_id, rpc_id)| (peer_id, (peer_id, rpc_id), 1)),
+                    now,
+                )
+                .into_ordered()
+                .map(|(item, _)| item)
+                .next()
+            });
+
+            if let Some((peer_id, rpc_id)) = staged_candidate {
+                store.dispatch(P2pChannelsRpcAction::RequestSend {
+                    peer_id,
+                    id: rpc_id,
+                    request: Box::new(P2pRpcRequest::StagedLedgerAuxAndPendingCoinbasesAtBlock(
+                        root_hash,
+                    )),
+                    on_init: Some(redux::callback!(
+                        on_prefetch_staged_parts_rpc_request(
+                            (peer_id: PeerId, rpc_id: P2pRpcId, request: P2pRpcRequest)
+                        ) -> crate::Action {
+                            let P2pRpcRequest::StagedLedgerAuxAndPendingCoinbasesAtBlock(
+                                block_hash,
+                            ) = request
+                            else {
+                                unreachable!()
+                            };
+                            TransitionFrontierAction::PrefetchStagedPartsPending {
+                                block_hash,
+                                peer_id,
+                                rpc_id,
+                            }
+                        }
+                    )),
+                });
+            }
+        }
+    }
+
+    // 2. Speculatively fetch `blocks_inbetween` (1 concurrent Block RPC per
+    //    verified OCaml peer, paced at >= 1050 ms/peer to stay cleanly inside
+    //    OCaml's Get_transition_chain 1 req/s/peer rate limit) alongside
+    //    snarked ledger sync.
+    let needed_blocks: Vec<mina_p2p_messages::v2::StateHash> = {
+        let tf = &store.state().transition_frontier;
+        let room = super::MAX_PREFETCH_BLOCKS_READY
+            .saturating_sub(tf.prefetch.blocks_ready.len() + tf.prefetch.blocks_in_flight.len());
+        blocks_inbetween
+            .iter()
+            .filter(|h| {
+                !tf.prefetch.blocks_ready.contains_key(*h)
+                    && !tf.prefetch.blocks_in_flight.contains_key(*h)
+                    && !tf.best_chain.iter().any(|b| b.hash() == *h)
+            })
+            .take(room)
+            .cloned()
+            .collect()
+    };
+    if !needed_blocks.is_empty() {
+        let block_peers: Vec<(PeerId, P2pRpcId)> = store
+            .state()
+            .p2p
+            .ready()
+            .map(|p2p| {
+                let tf = &store.state().transition_frontier;
+                let mut peers = Vec::new();
+                for (peer_id, peer) in p2p.ready_peers_iter() {
+                    if !peer.channels.rpc_pipeline.is_ocaml_pipeline()
+                        || !peer.channels.can_send_block_request()
+                        || !tf.block_peer_query_ready(peer_id, now)
+                    {
+                        continue;
+                    }
+                    let paced_ok = tf
+                        .prefetch
+                        .block_peer_last_sent
+                        .get(peer_id)
+                        .is_none_or(|t| {
+                            now.checked_sub(*t)
+                                .is_some_and(|d| d >= std::time::Duration::from_millis(1050))
+                        });
+                    if paced_ok {
+                        peers.push((*peer_id, peer.channels.next_local_rpc_id()));
+                    }
+                }
+                p2p.plan_sync_peers(
+                    peers
+                        .into_iter()
+                        .map(|(peer_id, rpc_id)| (peer_id, (peer_id, rpc_id), 1)),
+                    now,
+                )
+                .into_ordered()
+                .map(|(item, _)| item)
+                .collect()
+            })
+            .unwrap_or_default();
+
+        for ((peer_id, rpc_id), block_hash) in block_peers.into_iter().zip(needed_blocks) {
+            store.dispatch(P2pChannelsRpcAction::RequestSend {
+                peer_id,
+                id: rpc_id,
+                request: Box::new(P2pRpcRequest::Block(block_hash)),
+                on_init: Some(redux::callback!(
+                    on_prefetch_block_rpc_request(
+                        (peer_id: PeerId, rpc_id: P2pRpcId, request: P2pRpcRequest)
+                    ) -> crate::Action {
+                        let P2pRpcRequest::Block(block_hash) = request else {
+                            unreachable!()
+                        };
+                        TransitionFrontierAction::PrefetchBlockPending {
+                            block_hash,
+                            peer_id,
+                            rpc_id,
+                        }
+                    }
+                )),
+            });
+        }
+    }
+
+    // 3. Speculatively prefetch NumAccounts + ChildHashes (~150 KB) for
+    //    upcoming snarked ledgers (NextEpoch, RootSnarked), and fill idle peer
+    //    slots during active-ledger tails with dirty ChildAccounts batches.
+    snarked_prefetch_poll_effects(meta, store);
+}
+
+fn snarked_prefetch_poll_effects<S: crate::Service>(
+    meta: &redux::ActionMeta,
+    store: &mut redux::Store<crate::State, S, crate::Action>,
+) {
+    use crate::{
+        p2p::{
+            channels::rpc::{P2pChannelsRpcAction, P2pRpcId, P2pRpcRequest},
+            PeerId,
+        },
+        transition_frontier::sync::ledger::snarked::{
+            child_hashes_query_depth, TransitionFrontierSyncLedgerSnarkedState,
+        },
+    };
+    use mina_p2p_messages::v2::{LedgerHash, MinaLedgerSyncLedgerQueryStableV1};
+
+    let now = meta.time();
+    let (active_queue_len, upcoming_hashes): (usize, Vec<LedgerHash>) = {
+        let sync = &store.state().transition_frontier.sync;
+        let (sub, is_staking) = match sync {
+            TransitionFrontierSyncState::StakingLedgerPending(sub) => (sub, true),
+            TransitionFrontierSyncState::NextEpochLedgerPending(sub) => (sub, false),
+            _ => return,
+        };
+        let Some(snarked) = sub.ledger.snarked() else {
+            return;
+        };
+        let active_hash = snarked.ledger_hash().clone();
+        let active_queue_len = match snarked {
+            TransitionFrontierSyncLedgerSnarkedState::MerkleTreeSyncPending { queue, .. } => {
+                queue.len()
+            }
+            _ => usize::MAX,
+        };
+        let mut upcoming = Vec::new();
+        let next_hash = sub.best_tip.next_epoch_ledger_hash().clone();
+        let root_hash = sub.root_block.snarked_ledger_hash().clone();
+        if is_staking && next_hash != active_hash {
+            upcoming.push(next_hash.clone());
+        }
+        if root_hash != active_hash && !upcoming.contains(&root_hash) {
+            upcoming.push(root_hash);
+        }
+        (active_queue_len, upcoming)
+    };
+    if upcoming_hashes.is_empty() {
+        return;
+    }
+
+    // Need at least 4 ready peers before spending slots on upcoming ledger hashes.
+    let ready_count = store
+        .state()
+        .p2p
+        .ready()
+        .map_or(0, |p2p| p2p.ready_peers_iter().count());
+    if ready_count < 4 {
+        return;
+    }
+
+    // Phase A: Prefetch NumAccounts + WhatChildHashes for each upcoming ledger.
+    for target_hash in &upcoming_hashes {
+        let (need_num_accounts, num_in_flight_len, hash_items, failed_peers, confirmed_peers) = {
+            let pf_opt = store
+                .state()
+                .transition_frontier
+                .prefetch
+                .snarked
+                .get(target_hash);
+            match pf_opt {
+                None => (
+                    true,
+                    0,
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeSet::new(),
+                ),
+                Some(pf) if pf.hashes_complete => continue,
+                Some(pf) => (
+                    pf.num_accounts.is_none(),
+                    pf.num_accounts_in_flight.len(),
+                    pf.hash_queue
+                        .iter()
+                        .take(32)
+                        .map(|(a, h)| (a.clone(), h.clone()))
+                        .collect(),
+                    pf.failed_peers.clone(),
+                    pf.confirmed_peers.clone(),
+                ),
+            }
+        };
+
+        let peer_ok = |peer_id: &PeerId| {
+            failed_peers.get(peer_id).is_none_or(|t| {
+                now.checked_sub(*t)
+                    .is_some_and(|d| d >= std::time::Duration::from_secs(5))
+            })
+        };
+
+        if need_num_accounts && num_in_flight_len < 3 {
+            let candidates: Vec<(PeerId, P2pRpcId)> = store
+                .state()
+                .p2p
+                .ready()
+                .map(|p2p| {
+                    let already = store
+                        .state()
+                        .transition_frontier
+                        .prefetch
+                        .snarked
+                        .get(target_hash);
+                    let mut peers = Vec::new();
+                    for (peer_id, peer) in p2p.ready_peers_iter() {
+                        if !p2p.is_libp2p_peer(peer_id)
+                            || !peer.channels.can_send_sync_request()
+                            || !peer_ok(peer_id)
+                            || already
+                                .is_some_and(|pf| pf.num_accounts_in_flight.contains_key(peer_id))
+                        {
+                            continue;
+                        }
+                        peers.push((*peer_id, peer.channels.next_local_rpc_id()));
+                    }
+                    p2p.plan_sync_peers(peers.into_iter().map(|(pid, id)| (pid, (pid, id), 1)), now)
+                        .into_ordered()
+                        .map(|(item, _)| item)
+                        .take(3usize.saturating_sub(num_in_flight_len))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for (peer_id, rpc_id) in candidates {
+                let lh = target_hash.clone();
+                store.dispatch(P2pChannelsRpcAction::RequestSend {
+                    peer_id,
+                    id: rpc_id,
+                    request: Box::new(P2pRpcRequest::LedgerQuery(
+                        lh,
+                        MinaLedgerSyncLedgerQueryStableV1::NumAccounts,
+                    )),
+                    on_init: Some(redux::callback!(
+                        on_prefetch_snarked_num_accounts(
+                            (peer_id: PeerId, rpc_id: P2pRpcId, request: P2pRpcRequest)
+                        ) -> crate::Action {
+                            let P2pRpcRequest::LedgerQuery(ledger_hash, _) = request else {
+                                unreachable!()
+                            };
+                            let expected_hash = ledger_hash.clone();
+                            TransitionFrontierAction::PrefetchSnarkedPending {
+                                ledger_hash,
+                                address: None,
+                                expected_hash,
+                                peer_id,
+                                rpc_id,
+                            }
+                        }
+                    )),
+                });
+            }
+        } else if !hash_items.is_empty() {
+            let peers_with_room: Vec<(PeerId, usize)> = store
+                .state()
+                .p2p
+                .ready()
+                .map(|p2p| {
+                    let mut peers = Vec::new();
+                    for (peer_id, peer) in p2p.ready_peers_iter() {
+                        if !p2p.is_libp2p_peer(peer_id) || !peer_ok(peer_id) {
+                            continue;
+                        }
+                        let room = peer.channels.sync_request_room();
+                        if room == 0 {
+                            continue;
+                        }
+                        let cap = if confirmed_peers.contains(peer_id) {
+                            room.min(4)
+                        } else {
+                            1
+                        };
+                        peers.push((*peer_id, cap));
+                    }
+                    p2p.plan_sync_peers(peers.into_iter().map(|(pid, cap)| (pid, pid, cap)), now)
+                        .into_ordered()
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut item_iter = hash_items.into_iter();
+            'outer_hashes: for (peer_id, cap) in peers_with_room {
+                for _ in 0..cap {
+                    let Some((addr, expected_hash)) = item_iter.next() else {
+                        break 'outer_hashes;
+                    };
+                    let Some(rpc_id) = store
+                        .state()
+                        .p2p
+                        .get_ready_peer(&peer_id)
+                        .filter(|p| p.channels.can_send_sync_request())
+                        .map(|p| p.channels.next_local_rpc_id())
+                    else {
+                        break;
+                    };
+                    let Some(depth) = child_hashes_query_depth(addr.length()) else {
+                        continue;
+                    };
+                    let query = MinaLedgerSyncLedgerQueryStableV1::WhatChildHashes(
+                        addr.clone().into(),
+                        (depth as u64).into(),
+                    );
+                    let ledger_hash = target_hash.clone();
+                    if store.dispatch(P2pChannelsRpcAction::RequestSend {
+                        peer_id,
+                        id: rpc_id,
+                        request: Box::new(P2pRpcRequest::LedgerQuery(ledger_hash.clone(), query)),
+                        on_init: None,
+                    }) {
+                        store.dispatch(TransitionFrontierAction::PrefetchSnarkedPending {
+                            ledger_hash,
+                            address: Some(addr),
+                            expected_hash,
+                            peer_id,
+                            rpc_id,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase B: Tail-overlap ChildAccounts prefetch for the immediate next
+    // ledger once the active ledger's queue is completely empty and peers
+    // have spare pipeline slots sitting idle. Always reserve 8 slots per peer
+    // so active-ledger tail hedges never wait behind prefetches.
+    if active_queue_len > 0 {
+        return;
+    }
+    let next_target = &upcoming_hashes[0];
+    let (acct_items, failed_peers, confirmed_peers) = {
+        let Some(pf) = store
+            .state()
+            .transition_frontier
+            .prefetch
+            .snarked
+            .get(next_target)
+        else {
+            return;
+        };
+        let budget = pf.acct_request_budget();
+        if budget == 0 {
+            return;
+        }
+        (
+            pf.acct_queue
+                .iter()
+                .take(budget.min(256))
+                .map(|(a, h)| (a.clone(), h.clone()))
+                .collect::<Vec<_>>(),
+            pf.failed_peers.clone(),
+            pf.confirmed_peers.clone(),
+        )
+    };
+    if acct_items.is_empty() {
+        return;
+    }
+
+    let peers_with_room: Vec<(PeerId, usize)> = store
+        .state()
+        .p2p
+        .ready()
+        .map(|p2p| {
+            let mut peers = Vec::new();
+            for (peer_id, peer) in p2p.ready_peers_iter() {
+                if !p2p.is_libp2p_peer(peer_id) {
+                    continue;
+                }
+                if failed_peers.get(peer_id).is_some_and(|t| {
+                    now.checked_sub(*t)
+                        .is_some_and(|d| d < std::time::Duration::from_secs(5))
+                }) {
+                    continue;
+                }
+                let room = peer.channels.sync_request_room().saturating_sub(8);
+                if room > 0 {
+                    let cap = if confirmed_peers.contains(peer_id) {
+                        room
+                    } else {
+                        1
+                    };
+                    peers.push((*peer_id, cap));
+                }
+            }
+            p2p.plan_sync_peers(peers.into_iter().map(|(pid, room)| (pid, pid, room)), now)
+                .into_ordered()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut item_iter = acct_items.into_iter();
+    'outer_accts: for (peer_id, room) in peers_with_room {
+        for _ in 0..room {
+            let Some((addr, expected_hash)) = item_iter.next() else {
+                break 'outer_accts;
+            };
+            let Some(rpc_id) = store
+                .state()
+                .p2p
+                .get_ready_peer(&peer_id)
+                .filter(|p| p.channels.can_send_sync_request())
+                .map(|p| p.channels.next_local_rpc_id())
+            else {
+                break;
+            };
+            let query = MinaLedgerSyncLedgerQueryStableV1::WhatContents(addr.clone().into());
+            let ledger_hash = next_target.clone();
+            if store.dispatch(P2pChannelsRpcAction::RequestSend {
+                peer_id,
+                id: rpc_id,
+                request: Box::new(P2pRpcRequest::LedgerQuery(ledger_hash.clone(), query)),
+                on_init: None,
+            }) {
+                store.dispatch(TransitionFrontierAction::PrefetchSnarkedPending {
+                    ledger_hash,
+                    address: Some(addr),
+                    expected_hash,
+                    peer_id,
+                    rpc_id,
+                });
+            }
         }
     }
 }

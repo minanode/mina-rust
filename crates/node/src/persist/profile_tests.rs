@@ -109,7 +109,7 @@ fn replay_blocks(restored: crate::persist::load::Restored) {
             .then_some(ledger::staged_ledger::staged_ledger::SkipVerification::All);
         let applying = Instant::now();
         let result = ctx
-            .block_apply_with(block, pred, skip, true)
+            .block_apply_with(block, pred, skip, true, false)
             .expect("a restored block applies");
         times.push(applying.elapsed().as_secs_f64() * 1e3);
         pred = AppliedBlock {

@@ -336,6 +336,40 @@ pub fn event_source_effects<S: Service>(store: &mut Store<S>, action: EventSourc
                             .map_err(|err| format!("failed to fetch accounts: {err:?}")),
                     });
                 }
+                LedgerEvent::SyncAccountsSet {
+                    snarked_ledger_hash,
+                    address,
+                    sender,
+                    count,
+                    accepted,
+                } => {
+                    let matches_active = store
+                        .state()
+                        .transition_frontier
+                        .sync
+                        .ledger()
+                        .and_then(|s| s.snarked())
+                        .is_some_and(|s| s.ledger_hash() == &snarked_ledger_hash);
+                    if !matches_active {
+                        return;
+                    }
+                    if accepted {
+                        store.dispatch(
+                            crate::transition_frontier::sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsAccepted {
+                                address,
+                                count,
+                                sender,
+                            },
+                        );
+                    } else {
+                        store.dispatch(
+                            crate::transition_frontier::sync::ledger::snarked::TransitionFrontierSyncLedgerSnarkedAction::ChildAccountsRejected {
+                                address,
+                                sender,
+                            },
+                        );
+                    }
+                }
             },
             Event::Snark(event) => match event {
                 SnarkEvent::BlockVerifyMeasured {

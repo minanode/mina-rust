@@ -19,6 +19,7 @@ impl TransitionFrontierSyncState {
         mut state_context: crate::Substate<Self>,
         action: TransitionFrontierSyncActionWithMetaRef<'_>,
         best_chain: &[AppliedBlock],
+        mut adoption: crate::transition_frontier::PrefetchedSyncAdoption,
     ) {
         let Ok(state) = state_context.get_substate_mut() else {
             // TODO: log or propagate
@@ -492,11 +493,22 @@ impl TransitionFrontierSyncState {
                             time: meta.time(),
                             block: (*block).clone(),
                         }
+                    } else if let Some(block) = adoption.blocks_ready.remove(&block_hash) {
+                        TransitionFrontierSyncBlockState::FetchSuccess {
+                            time: meta.time(),
+                            block,
+                        }
                     } else {
+                        let mut attempts = BTreeMap::new();
+                        if let Some((peer_id, rpc_id, time)) =
+                            adoption.blocks_in_flight.remove(&block_hash)
+                        {
+                            attempts.insert(peer_id, PeerRpcState::Pending { time, rpc_id });
+                        }
                         TransitionFrontierSyncBlockState::FetchPending {
                             time: meta.time(),
                             block_hash,
-                            attempts: Default::default(),
+                            attempts,
                         }
                     }
                 }));
@@ -720,6 +732,7 @@ impl TransitionFrontierSyncState {
                     TransitionFrontierSyncLedgerState::reducer(
                         crate::Substate::from_compatible_substate(state_context),
                         meta.with_action(a),
+                        adoption,
                     );
                 }
             }

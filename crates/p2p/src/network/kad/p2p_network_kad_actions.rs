@@ -101,9 +101,11 @@ impl EnablingCondition<P2pState> for P2pNetworkKademliaAction {
                     .is_some()
                     && discovery_state.request(peer_id).is_some()
             }
-            P2pNetworkKademliaAction::StartBootstrap { .. } => discovery_state
-                .status
-                .can_bootstrap(time, &state.config.timeouts),
+            P2pNetworkKademliaAction::StartBootstrap { .. } => discovery_state.can_bootstrap(
+                time,
+                &state.config.timeouts,
+                state.wants_more_libp2p_peers(),
+            ),
             P2pNetworkKademliaAction::BootstrapFinished => {
                 // TODO: also can run bootstrap on timely basis.
                 matches!(

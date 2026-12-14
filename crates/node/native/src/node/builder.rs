@@ -298,6 +298,12 @@ impl NodeBuilder {
         self
     }
 
+    /// The most sync requests kept unanswered with one libp2p peer.
+    pub fn p2p_sync_requests_per_peer(&mut self, limit: usize) -> &mut Self {
+        self.p2p.limits = self.p2p.limits.with_sync_requests_per_peer(Some(limit));
+        self
+    }
+
     /// Override default p2p task spawner.
     pub fn p2p_custom_task_spawner(
         &mut self,

@@ -1,4 +1,10 @@
 use super::{
+    ledger_service::{
+        convert_wire_accounts_serial, estimate_staged_ledger_diff_bytes, hash_delta_leaves_serial,
+        hash_unattached_accounts_serial, prepare_unattached_subtree_serial,
+        ConvertedAccountsOutcome, PreconvertedDiffCache, PreparedDeltaHashes,
+        PreparedUnattachedSubtree,
+    },
     read::{LedgerReadId, LedgerReadRequest, LedgerReadResponse, LedgerStatus},
     write::{LedgerWriteRequest, LedgerWriteResponse},
     LedgerCtx, LedgerService,
@@ -21,10 +27,10 @@ use mina_core::{channels::mpsc, thread};
 use mina_p2p_messages::v2::{self, LedgerHash, MinaBaseAccountBinableArgStableV2};
 use mina_signer::CompressedPubKey;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
     },
 };
 
@@ -64,6 +70,41 @@ pub(super) enum LedgerRequest {
         parent: LedgerAddress,
         expected_hash: LedgerHash,
         accounts: Vec<MinaBaseAccountBinableArgStableV2>,
+    },
+    AccountsSetSyncReject {
+        snarked_ledger_hash: LedgerHash,
+        address: LedgerAddress,
+        sender: crate::p2p::PeerId,
+        count: u64,
+        generation: u64,
+    },
+    AccountsSetPreparedUnattached {
+        snarked_ledger_hash: LedgerHash,
+        parent: LedgerAddress,
+        expected_hash: LedgerHash,
+        sender: crate::p2p::PeerId,
+        count: u64,
+        prepared: PreparedUnattachedSubtree,
+        generation: u64,
+    },
+    AccountsSetConverted {
+        snarked_ledger_hash: LedgerHash,
+        parent: LedgerAddress,
+        expected_hash: LedgerHash,
+        sender: crate::p2p::PeerId,
+        count: u64,
+        accounts: Vec<Account>,
+        generation: u64,
+    },
+    AccountsSetDeltaHashed {
+        snarked_ledger_hash: LedgerHash,
+        parent: LedgerAddress,
+        expected_hash: LedgerHash,
+        sender: crate::p2p::PeerId,
+        count: u64,
+        account_unchanged: Vec<bool>,
+        prepared: PreparedDeltaHashes,
+        generation: u64,
     },
     /// expected response: `Vec<Account>`
     AccountsGet {
@@ -152,9 +193,12 @@ impl LedgerRequest {
         request: LedgerReadRequest,
     ) -> LedgerReadResponse {
         let (sender, _receiver) = mpsc::tracked_unbounded_channel();
-        match Self::Read(LedgerReadId::new_unchecked(0, 0), request)
-            .handle(ctx, &LedgerCaller(sender))
-        {
+        let sync_state = SyncAccountsSharedState::default();
+        match Self::Read(LedgerReadId::new_unchecked(0, 0), request).handle(
+            ctx,
+            &LedgerCaller(sender),
+            &sync_state,
+        ) {
             LedgerResponse::Read(_, response) => response,
             _ => unreachable!(),
         }
@@ -166,13 +210,19 @@ impl LedgerRequest {
         request: LedgerWriteRequest,
     ) -> LedgerWriteResponse {
         let (sender, _receiver) = mpsc::tracked_unbounded_channel();
-        match Self::Write(request).handle(ctx, &LedgerCaller(sender)) {
+        let sync_state = SyncAccountsSharedState::default();
+        match Self::Write(request).handle(ctx, &LedgerCaller(sender), &sync_state) {
             LedgerResponse::Write(response) => response,
             _ => unreachable!(),
         }
     }
 
-    fn handle(self, ledger_ctx: &mut LedgerCtx, caller: &LedgerCaller) -> LedgerResponse {
+    fn handle(
+        self,
+        ledger_ctx: &mut LedgerCtx,
+        caller: &LedgerCaller,
+        sync_state: &SyncAccountsSharedState,
+    ) -> LedgerResponse {
         match self {
             #[cfg(test)]
             Self::TestDelay(delay) => {
@@ -256,6 +306,7 @@ impl LedgerRequest {
                     pred_block,
                     skip_verification,
                     restored,
+                    body_validated,
                 } => {
                     let block_hash = block.hash().clone();
                     let skip_verification = if skip_verification {
@@ -263,10 +314,16 @@ impl LedgerRequest {
                     } else {
                         None
                     };
-                    let result =
-                        ledger_ctx.block_apply_with(block, pred_block, skip_verification, restored);
+                    let result = ledger_ctx.block_apply_with(
+                        block,
+                        pred_block,
+                        skip_verification,
+                        restored,
+                        body_validated,
+                    );
                     if matches!(&result, Err(super::write::BlockApplyError::LocalState(_))) {
                         ledger_ctx.invalidate_for_resync();
+                        sync_state.clear_sync_parents();
                     }
                     LedgerWriteResponse::BlockApply { block_hash, result }
                 }
@@ -290,6 +347,7 @@ impl LedgerRequest {
                     if result.is_err() {
                         ledger_ctx.invalidate_for_resync();
                     }
+                    sync_state.clear_sync_parents();
                     LedgerWriteResponse::Commit {
                         best_tip_hash,
                         result,
@@ -435,6 +493,207 @@ impl LedgerRequest {
                 &expected_hash,
                 accounts,
             )),
+            LedgerRequest::AccountsSetSyncReject {
+                snarked_ledger_hash,
+                address,
+                sender,
+                count,
+                generation,
+            } => {
+                if generation == sync_state.generation.load(Ordering::Acquire) {
+                    ledger_ctx.send_event(super::LedgerEvent::SyncAccountsSet {
+                        snarked_ledger_hash,
+                        address,
+                        sender,
+                        count,
+                        accepted: false,
+                    });
+                }
+                LedgerResponse::Success
+            }
+            LedgerRequest::AccountsSetPreparedUnattached {
+                snarked_ledger_hash,
+                parent,
+                expected_hash,
+                sender,
+                count,
+                prepared,
+                generation,
+            } => {
+                if generation == sync_state.generation.load(Ordering::Acquire) {
+                    let accepted = ledger_ctx
+                        .apply_prepared_unattached_subtree(
+                            snarked_ledger_hash.clone(),
+                            &parent,
+                            &expected_hash,
+                            prepared,
+                        )
+                        .as_ref()
+                        == Ok(&expected_hash);
+                    ledger_ctx.send_event(super::LedgerEvent::SyncAccountsSet {
+                        snarked_ledger_hash,
+                        address: parent,
+                        sender,
+                        count,
+                        accepted,
+                    });
+                }
+                LedgerResponse::Success
+            }
+            LedgerRequest::AccountsSetConverted {
+                snarked_ledger_hash,
+                parent,
+                expected_hash,
+                sender,
+                count,
+                accounts,
+                generation,
+            } => {
+                if generation != sync_state.generation.load(Ordering::Acquire) {
+                    return LedgerResponse::Success;
+                }
+                let outcome = ledger_ctx.prepare_or_apply_converted_accounts(
+                    snarked_ledger_hash.clone(),
+                    &parent,
+                    &expected_hash,
+                    accounts,
+                );
+                match outcome {
+                    ConvertedAccountsOutcome::Done(res) => {
+                        let accepted = res.as_ref() == Ok(&expected_hash);
+                        if ledger_ctx.sync_ledger_has_parent(&snarked_ledger_hash) == Some(false) {
+                            sync_state.mark_unattached(snarked_ledger_hash.clone());
+                        } else {
+                            sync_state.unmark_unattached(&snarked_ledger_hash);
+                        }
+                        ledger_ctx.send_event(super::LedgerEvent::SyncAccountsSet {
+                            snarked_ledger_hash,
+                            address: parent,
+                            sender,
+                            count,
+                            accepted,
+                        });
+                    }
+                    ConvertedAccountsOutcome::NeedFullHash { accounts } => {
+                        sync_state.mark_unattached(snarked_ledger_hash.clone());
+                        let caller = caller.clone();
+                        let current_gen = sync_state.generation.clone();
+                        rayon::spawn(move || {
+                            if generation != current_gen.load(Ordering::Acquire) {
+                                return;
+                            }
+                            match hash_unattached_accounts_serial(&parent, accounts) {
+                                Ok(prepared) if prepared.answer_hash == expected_hash => {
+                                    let _ = caller.try_call(
+                                        LedgerRequest::AccountsSetPreparedUnattached {
+                                            snarked_ledger_hash,
+                                            parent,
+                                            expected_hash,
+                                            sender,
+                                            count,
+                                            prepared,
+                                            generation,
+                                        },
+                                    );
+                                }
+                                _ => {
+                                    let _ = caller.try_call(LedgerRequest::AccountsSetSyncReject {
+                                        snarked_ledger_hash,
+                                        address: parent,
+                                        sender,
+                                        count,
+                                        generation,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    ConvertedAccountsOutcome::NeedDeltaHash {
+                        accounts,
+                        account_unchanged,
+                        cached_leaf_hashes,
+                        cached_inner_hashes,
+                        destructive,
+                    } => {
+                        sync_state.unmark_unattached(&snarked_ledger_hash);
+                        let caller = caller.clone();
+                        let current_gen = sync_state.generation.clone();
+                        rayon::spawn(move || {
+                            if generation != current_gen.load(Ordering::Acquire) {
+                                return;
+                            }
+                            match hash_delta_leaves_serial(
+                                &parent,
+                                &expected_hash,
+                                accounts,
+                                cached_leaf_hashes,
+                                cached_inner_hashes,
+                                destructive,
+                            ) {
+                                Ok(Some(prepared)) => {
+                                    let _ =
+                                        caller.try_call(LedgerRequest::AccountsSetDeltaHashed {
+                                            snarked_ledger_hash,
+                                            parent,
+                                            expected_hash,
+                                            sender,
+                                            count,
+                                            account_unchanged,
+                                            prepared,
+                                            generation,
+                                        });
+                                }
+                                _ => {
+                                    let _ = caller.try_call(LedgerRequest::AccountsSetSyncReject {
+                                        snarked_ledger_hash,
+                                        address: parent,
+                                        sender,
+                                        count,
+                                        generation,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+                LedgerResponse::Success
+            }
+            LedgerRequest::AccountsSetDeltaHashed {
+                snarked_ledger_hash,
+                parent,
+                expected_hash,
+                sender,
+                count,
+                account_unchanged,
+                prepared,
+                generation,
+            } => {
+                if generation == sync_state.generation.load(Ordering::Acquire) {
+                    let accepted = ledger_ctx
+                        .apply_delta_hashed(
+                            snarked_ledger_hash.clone(),
+                            &parent,
+                            &expected_hash,
+                            &account_unchanged,
+                            prepared,
+                        )
+                        .as_ref()
+                        == Ok(&expected_hash);
+                    if ledger_ctx.sync_ledger_has_parent(&snarked_ledger_hash) == Some(false) {
+                        sync_state.mark_unattached(snarked_ledger_hash.clone());
+                    } else {
+                        sync_state.unmark_unattached(&snarked_ledger_hash);
+                    }
+                    ledger_ctx.send_event(super::LedgerEvent::SyncAccountsSet {
+                        snarked_ledger_hash,
+                        address: parent,
+                        sender,
+                        count,
+                        accepted,
+                    });
+                }
+                LedgerResponse::Success
+            }
             LedgerRequest::ChildHashesGet {
                 snarked_ledger_hash,
                 parent,
@@ -462,9 +721,17 @@ impl LedgerRequest {
                 // The candidates come closest to the target first.
                 let res = ledger_ctx.copy_snarked_ledger_contents_for_sync(
                     &origin_snarked_ledger_hash,
-                    target_snarked_ledger_hash,
+                    target_snarked_ledger_hash.clone(),
                     overwrite,
                 );
+                if matches!(res, Ok(true)) {
+                    sync_state.bump_generation();
+                }
+                if ledger_ctx.sync_ledger_has_parent(&target_snarked_ledger_hash) == Some(false) {
+                    sync_state.mark_unattached(target_snarked_ledger_hash);
+                } else {
+                    sync_state.unmark_unattached(&target_snarked_ledger_hash);
+                }
                 LedgerResponse::SnarkedLedgerContentsCopied(res)
             }
             LedgerRequest::GetMask { ledger_hash } => {
@@ -515,10 +782,53 @@ struct LedgerRequestWithChan {
     responder: Option<std::sync::mpsc::SyncSender<LedgerResponse>>,
 }
 
+#[derive(Clone, Default)]
+struct SyncAccountsSharedState {
+    generation: Arc<AtomicU64>,
+    /// Sync target hashes known to be unattached (no parent mask), so Rayon
+    /// can hash their subtrees directly without touching any `Mask`.
+    unattached_ledgers: Arc<RwLock<BTreeSet<LedgerHash>>>,
+}
+
+impl SyncAccountsSharedState {
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn mark_unattached(&self, hash: LedgerHash) {
+        if let Ok(mut set) = self.unattached_ledgers.write() {
+            set.insert(hash);
+        }
+    }
+
+    fn unmark_unattached(&self, hash: &LedgerHash) {
+        if let Ok(mut set) = self.unattached_ledgers.write() {
+            set.remove(hash);
+        }
+    }
+
+    fn is_unattached(&self, hash: &LedgerHash) -> bool {
+        self.unattached_ledgers
+            .read()
+            .ok()
+            .is_some_and(|set| set.contains(hash))
+    }
+
+    fn clear_sync_parents(&self) {
+        self.bump_generation();
+        if let Ok(mut set) = self.unattached_ledgers.write() {
+            set.clear();
+        }
+    }
+}
+
 pub struct LedgerManager {
     caller: LedgerCaller,
     join_handle: thread::JoinHandle<LedgerCtx>,
     account_read_generation: Arc<AtomicU64>,
+    sync_accounts: SyncAccountsSharedState,
+    preconverted_diffs: Arc<Mutex<PreconvertedDiffCache>>,
+    has_event_sender: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -547,6 +857,10 @@ impl LedgerManager {
         let (sender, mut receiver) = mpsc::tracked_unbounded_channel();
         let caller = LedgerCaller(sender);
         let ledger_caller = caller.clone();
+        let sync_accounts = SyncAccountsSharedState::default();
+        let worker_sync_accounts = sync_accounts.clone();
+        let preconverted_diffs = ledger_ctx.preconverted_diffs_handle();
+        let has_event_sender = Arc::new(AtomicBool::new(ledger_ctx.has_event_sender()));
 
         let ledger_manager_loop = move || {
             // Async callers have no blocking receiver to detect a dropped
@@ -562,7 +876,8 @@ impl LedgerManager {
             let _guard = WorkerGuard;
             while let Some(msg) = receiver.blocking_recv() {
                 let LedgerRequestWithChan { request, responder } = msg.0;
-                let response = request.handle(&mut ledger_ctx, &ledger_caller);
+                let response =
+                    request.handle(&mut ledger_ctx, &ledger_caller, &worker_sync_accounts);
                 match (response, responder) {
                     (LedgerResponse::TransactionPoolAccounts(id, result), _) => {
                         ledger_ctx
@@ -598,6 +913,37 @@ impl LedgerManager {
             caller,
             join_handle,
             account_read_generation: Default::default(),
+            sync_accounts,
+            preconverted_diffs,
+            has_event_sender,
+        }
+    }
+
+    pub fn preconvert_block_diff(&self, block: mina_core::block::ArcBlockWithHash) {
+        if !mina_core::thread::is_rayon_pool_ready() {
+            return;
+        }
+        let cache = self.preconverted_diffs.clone();
+        let generation = match cache.lock() {
+            Ok(guard) => guard.generation(),
+            Err(_) => return,
+        };
+        rayon::spawn(move || {
+            let est_bytes = estimate_staged_ledger_diff_bytes(&block.body().staged_ledger_diff);
+            let Ok(diff) =
+                ledger::staged_ledger::diff::Diff::try_from(&block.body().staged_ledger_diff)
+            else {
+                return;
+            };
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(generation, &block, est_bytes, diff);
+            }
+        });
+    }
+
+    pub fn clear_preconverted_diffs(&self) {
+        if let Ok(mut guard) = self.preconverted_diffs.lock() {
+            guard.clear();
         }
     }
 
@@ -899,6 +1245,99 @@ impl<T: LedgerService> TransitionFrontierSyncLedgerSnarkedService for T {
             res => Err(format_response_error("accounts_set", res)),
         }
     }
+
+    fn accounts_set_async(
+        &self,
+        snarked_ledger_hash: LedgerHash,
+        parent: &LedgerAddress,
+        expected_hash: &LedgerHash,
+        accounts: Vec<MinaBaseAccountBinableArgStableV2>,
+        sender: crate::p2p::PeerId,
+    ) -> Option<Result<LedgerHash, String>> {
+        let manager = self.ledger_manager();
+        if !manager.has_event_sender.load(Ordering::Acquire)
+            || !mina_core::thread::is_rayon_pool_ready()
+        {
+            return Some(self.accounts_set(snarked_ledger_hash, parent, expected_hash, accounts));
+        }
+        let count = accounts.len() as u64;
+        let generation = manager.sync_accounts.generation.load(Ordering::Acquire);
+        let parent = parent.clone();
+        let expected_hash = expected_hash.clone();
+        if accounts.is_empty() {
+            manager.call(LedgerRequest::AccountsSetConverted {
+                snarked_ledger_hash,
+                parent,
+                expected_hash,
+                sender,
+                count,
+                accounts: Vec::new(),
+                generation,
+            });
+            return None;
+        }
+        let is_unattached = manager.sync_accounts.is_unattached(&snarked_ledger_hash);
+        let caller = manager.caller.clone();
+        let current_gen = manager.sync_accounts.generation.clone();
+        if is_unattached {
+            rayon::spawn(move || {
+                if generation != current_gen.load(Ordering::Acquire) {
+                    return;
+                }
+                match prepare_unattached_subtree_serial(&parent, accounts) {
+                    Ok(prepared) if prepared.answer_hash == expected_hash => {
+                        let _ = caller.try_call(LedgerRequest::AccountsSetPreparedUnattached {
+                            snarked_ledger_hash,
+                            parent,
+                            expected_hash,
+                            sender,
+                            count,
+                            prepared,
+                            generation,
+                        });
+                    }
+                    _ => {
+                        let _ = caller.try_call(LedgerRequest::AccountsSetSyncReject {
+                            snarked_ledger_hash,
+                            address: parent,
+                            sender,
+                            count,
+                            generation,
+                        });
+                    }
+                }
+            });
+        } else {
+            rayon::spawn(move || {
+                if generation != current_gen.load(Ordering::Acquire) {
+                    return;
+                }
+                match convert_wire_accounts_serial(&parent, accounts) {
+                    Ok(accounts) => {
+                        let _ = caller.try_call(LedgerRequest::AccountsSetConverted {
+                            snarked_ledger_hash,
+                            parent,
+                            expected_hash,
+                            sender,
+                            count,
+                            accounts,
+                            generation,
+                        });
+                    }
+                    Err(_) => {
+                        let _ = caller.try_call(LedgerRequest::AccountsSetSyncReject {
+                            snarked_ledger_hash,
+                            address: parent,
+                            sender,
+                            count,
+                            generation,
+                        });
+                    }
+                }
+            });
+        }
+        None
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -911,16 +1350,19 @@ mod tests {
         let mut ctx = LedgerCtx::default();
         let (sender, _receiver) = mpsc::tracked_unbounded_channel();
         let caller = LedgerCaller(sender);
+        let sync_state = SyncAccountsSharedState::default();
         let mut mask = Mask::new_unattached(super::super::LEDGER_DEPTH);
         let hash: LedgerHash = mask.merkle_root().into();
         let read = |hash| LedgerRequest::AccountsGet {
             ledger_hash: hash,
             account_ids: vec![],
         };
-        assert!(matches!(read(hash.clone()).handle(&mut ctx, &caller),
-            LedgerResponse::AccountsGet(Err(error)) if error == "Ledger unavailable"));
+        assert!(
+            matches!(read(hash.clone()).handle(&mut ctx, &caller, &sync_state),
+            LedgerResponse::AccountsGet(Err(error)) if error == "Ledger unavailable")
+        );
         ctx.insert_genesis_ledger(mask);
-        assert!(matches!(read(hash).handle(&mut ctx, &caller),
+        assert!(matches!(read(hash).handle(&mut ctx, &caller, &sync_state),
             LedgerResponse::AccountsGet(Ok(accounts)) if accounts.is_empty()));
     }
 
@@ -1018,6 +1460,9 @@ mod tests {
                         caller,
                         join_handle: thread::spawn(LedgerCtx::default),
                         account_read_generation: Default::default(),
+                        sync_accounts: Default::default(),
+                        preconverted_diffs: Default::default(),
+                        has_event_sender: Arc::new(AtomicBool::new(false)),
                     };
                     let _ = manager.get_accounts(&LedgerHash::zero(), vec![]);
                 }
@@ -1065,6 +1510,7 @@ mod sync_query_tests {
             .unwrap();
         let (sender, _receiver) = mpsc::tracked_unbounded_channel();
         let caller = LedgerCaller(sender);
+        let sync_state = SyncAccountsSharedState::default();
         // The local comparison path needs these hashes while syncing.
         assert!(matches!(
             LedgerRequest::ChildHashesGet {
@@ -1072,7 +1518,7 @@ mod sync_query_tests {
                 parent: LedgerAddress::root(),
                 depth: 1,
             }
-            .handle(&mut ctx, &caller),
+            .handle(&mut ctx, &caller, &sync_state),
             LedgerResponse::ChildHashes(Some(_))
         ));
         assert!(matches!(
@@ -1080,7 +1526,7 @@ mod sync_query_tests {
                 LedgerReadId::new_unchecked(0, 0),
                 LedgerReadRequest::GetChildHashesAtAddr(target, LedgerAddress::root(), 1,)
             )
-            .handle(&mut ctx, &caller),
+            .handle(&mut ctx, &caller, &sync_state),
             LedgerResponse::Read(_, LedgerReadResponse::GetChildHashesAtAddr(None))
         ));
     }

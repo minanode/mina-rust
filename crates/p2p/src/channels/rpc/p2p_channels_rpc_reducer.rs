@@ -66,6 +66,12 @@ impl P2pChannelsRpcState {
         }
         // OCaml serving budgets are charged only on the libp2p wire path.
         // WebRTC keeps its existing per-peer pending-request cap.
+        let max_sync_requests = p2p_state.config.limits.sync_requests_per_peer();
+        let is_ocaml = p2p_state
+            .peers
+            .get(&peer_id)
+            .and_then(|peer| peer.identify.as_ref())
+            .is_some_and(|id| P2pRpcPipeline::is_ocaml_agent(id.agent_version.as_deref()));
         let peer_state = &mut p2p_state
             .get_ready_peer_mut(&peer_id)
             .ok_or_else(|| format!("Peer state not found for: {action:?}"))?
@@ -109,6 +115,10 @@ impl P2pChannelsRpcState {
                     },
                 };
                 *pipeline = P2pRpcPipeline::for_peer(is_libp2p, pipeline.peer_limit);
+                if is_libp2p && is_ocaml {
+                    pipeline.set_ocaml_peer();
+                }
+                pipeline.cap_libp2p(max_sync_requests);
 
                 let (dispatcher, state) = state_context.into_dispatcher_and_state();
                 let p2p_state: &P2pState = state.substate()?;
@@ -237,7 +247,7 @@ impl P2pChannelsRpcState {
                             ),
                             peer_id = display(peer_id),
                         );
-                        if !is_libp2p && P2pRpcPipeline::takes(request) {
+                        if P2pRpcPipeline::takes(request) {
                             sync_stats.record_timeout(meta.time());
                         }
                         *local = P2pRpcLocalState::TimedOut {
@@ -292,11 +302,10 @@ impl P2pChannelsRpcState {
                 // browser's refusal, an error or another kind doesn't
                 // (`sync_answer_matches`).
                 let ranked_sent = |sent: redux::Timestamp, request: &P2pRpcRequest| {
-                    (!is_libp2p
-                        && response
-                            .as_deref()
-                            .is_some_and(|r| super::sync_answer_matches(request, r)))
-                    .then_some(sent)
+                    response
+                        .as_deref()
+                        .is_some_and(|r| super::sync_answer_matches(request, r))
+                        .then_some(sent)
                 };
                 let answered_sent = if let Some(pipelined) = pipeline.get(rpc_id) {
                     let answered_sent = ranked_sent(pipelined.sent, &pipelined.request);

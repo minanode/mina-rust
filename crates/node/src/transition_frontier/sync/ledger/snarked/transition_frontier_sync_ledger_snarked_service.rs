@@ -40,4 +40,19 @@ pub trait TransitionFrontierSyncLedgerSnarkedService: redux::Service {
         expected_hash: &LedgerHash,
         accounts: Vec<MinaBaseAccountBinableArgStableV2>,
     ) -> Result<LedgerHash, String>;
+
+    /// Non-blocking batch-parallel variant of [`Self::accounts_set`].
+    /// Returns `None` when verification and insertion are running off-thread
+    /// and will deliver [`crate::ledger::LedgerEvent::SyncAccountsSet`], or
+    /// `Some(result)` when executed synchronously.
+    fn accounts_set_async(
+        &self,
+        snarked_ledger_hash: LedgerHash,
+        parent: &LedgerAddress,
+        expected_hash: &LedgerHash,
+        accounts: Vec<MinaBaseAccountBinableArgStableV2>,
+        _sender: crate::p2p::PeerId,
+    ) -> Option<Result<LedgerHash, String>> {
+        Some(self.accounts_set(snarked_ledger_hash, parent, expected_hash, accounts))
+    }
 }

@@ -138,6 +138,7 @@ fn ledger_node(queued: usize) -> (crate::State, ArcBlockWithHash) {
                 pending_addresses: Default::default(),
                 unavailable_peers: Default::default(),
                 peer_query_errors: Default::default(),
+                confirmed_peers: Default::default(),
             }
             .into(),
         });
@@ -394,33 +395,34 @@ fn the_staged_ledger_comes_from_the_near_relay() {
     }
 }
 
-/// libp2p peers aren't ranked: each takes one query, timed or not.
+/// libp2p peers are ranked fastest-first and pipeline up to their full
+/// limit across all non-demoted peers so bulk sync saturates healthy peers.
+/// Matching answers update `sync_stats`; wrong-kind answers do not.
 #[test]
-fn libp2p_peers_are_not_ranked() {
+fn libp2p_peers_are_ranked_and_pipelined_for_ledger_queries() {
     let (mut state, root) = ledger_node(20);
     add_peer(&mut state, far(), true, &root, Some(stats(200)));
     add_peer(&mut state, near(), true, &root, Some(stats(20)));
     run(&mut state, SnarkedAction::PeersQuery, at_ms(1_000));
-    assert_eq!((pending(&state, &near()), pending(&state, &far())), (1, 1));
-    // A libp2p peer's answer doesn't time it.
-    let id = pending_rpc_ids(&state, &near()).first().copied().unwrap();
-    let before = state
-        .p2p
-        .get_ready_peer(&near())
-        .unwrap()
-        .channels
-        .sync_stats
-        .clone();
+    assert_eq!(
+        (pending(&state, &near()), pending(&state, &far())),
+        (
+            crate::p2p::channels::rpc::MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS,
+            crate::p2p::channels::rpc::MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS,
+        )
+    );
+    // A matching ledger answer times a libp2p peer.
+    let ids = pending_rpc_ids(&state, &near());
     run(
         &mut state,
         P2pChannelsRpcAction::ResponseReceived {
             peer_id: near(),
-            id,
+            id: ids[0],
             response: Some(Box::new(P2pRpcResponse::LedgerQuery(
-                MinaLedgerSyncLedgerAnswerStableV2::NumAccounts(0u64.into(), ledger_hash(1)),
+                MinaLedgerSyncLedgerAnswerStableV2::ContentsAre(Vec::new().into_iter().collect()),
             ))),
         },
-        at_ms(1_100),
+        at_ms(1_010),
     );
     let after = &state
         .p2p
@@ -428,7 +430,10 @@ fn libp2p_peers_are_not_ranked() {
         .unwrap()
         .channels
         .sync_stats;
-    assert_eq!(&before, after);
+    assert_eq!(
+        after.fastest.map(|(d, _)| d),
+        Some(Duration::from_millis(10))
+    );
 }
 
 /// An answer the sync rejects drops the peer's timing, as it was timed

@@ -18,15 +18,22 @@ impl P2pConnectionOutgoingEffectfulAction {
         Store::Service: P2pConnectionService,
     {
         match self {
-            P2pConnectionOutgoingEffectfulAction::RandomInit { peers } => {
-                let picked_peer = store.service().random_pick(&peers);
-                if let Some(picked_peer) = picked_peer {
-                    store.dispatch(P2pConnectionOutgoingAction::Reconnect {
+            P2pConnectionOutgoingEffectfulAction::RandomInit { mut peers } => {
+                // Dial up to 8 distinct candidates per tick while below
+                // `libp2p_target_peers` (each `Reconnect` enforces the dial
+                // deficit and `max_dials_per_minute` budget).
+                for _ in 0..8 {
+                    let Some(picked_peer) = store.service().random_pick(&peers) else {
+                        break;
+                    };
+                    let picked_id = *picked_peer.peer_id();
+                    peers.retain(|p| *p.peer_id() != picked_id);
+                    if !store.dispatch(P2pConnectionOutgoingAction::Reconnect {
                         opts: picked_peer,
                         rpc_id: None,
-                    });
-                } else {
-                    bug_condition!("Picked peer is None");
+                    }) {
+                        break;
+                    }
                 }
             }
             P2pConnectionOutgoingEffectfulAction::Init { opts, .. } => {

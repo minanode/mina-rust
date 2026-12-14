@@ -124,19 +124,363 @@ impl std::io::Write for LedgerAnswerSize {
     }
 }
 
-/// Hash of a subtree of `height` whose leaves are `leaf_hashes`, left to
-/// right, followed by empty accounts.
-fn subtree_hash(mut level: Vec<Fp>, height: usize) -> Fp {
+/// Computes the subtree root hash and all newly computed inner `(address, hash)`
+/// pairs for a subtree of `height` rooted at `parent` whose leaves are
+/// `leaf_hashes` (left to right, followed by empty leaves).
+///
+/// When `parent_cache` is `Some(mask)`, any subtree whose leaves are all
+/// unchanged reuses its cached hash from `mask` (or its parent chain) without
+/// rehashing. Levels with at least 8 dirty nodes hash in parallel on Rayon.
+fn subtree_hashes_parallel(
+    parent: &LedgerAddress,
+    leaf_hashes: &[(Fp, bool)],
+    height: usize,
+    parent_cache: Option<&Mask>,
+) -> (Fp, Vec<(LedgerAddress, Fp)>) {
     use ledger::{TreeVersion, V2};
-    let mut empty = Account::empty().hash();
-    for height in 0..height {
-        level = level
-            .chunks(2)
-            .map(|pair| V2::hash_node(height, pair[0], pair.get(1).copied().unwrap_or(empty)))
-            .collect();
-        empty = V2::hash_node(height, empty, empty);
+
+    if leaf_hashes.is_empty() {
+        return (super::ledger_empty_fp_at_height(height), Vec::new());
     }
-    level.first().copied().unwrap_or(empty)
+    if height == 0 {
+        return (leaf_hashes[0].0, Vec::new());
+    }
+
+    let first = parent.to_index().0 << height;
+    let mut level: Vec<(Fp, bool)> = leaf_hashes.to_vec();
+    let mut computed_inner: Vec<(LedgerAddress, Fp)> = Vec::with_capacity(leaf_hashes.len());
+
+    for h in 0..height {
+        let empty_h = super::ledger_empty_fp_at_height(h);
+        let empty_next = super::ledger_empty_fp_at_height(h + 1);
+        let node_depth = LEDGER_DEPTH - 1 - h;
+        let base_idx = first >> (h + 1);
+        let n_pairs = level.len().div_ceil(2);
+
+        let mut next_level: Vec<(Fp, bool)> = vec![(empty_next, true); n_pairs];
+        let mut to_hash: Vec<(usize, LedgerAddress, Fp, Fp)> = Vec::new();
+        let mut cache_lookup_meta: Vec<(usize, LedgerAddress, Fp, Fp)> = Vec::new();
+        let mut cache_lookup_addrs: Vec<LedgerAddress> = Vec::new();
+
+        for k in 0..n_pairs {
+            let (left_fp, left_u) = level[2 * k];
+            let (right_fp, right_u) = level.get(2 * k + 1).copied().unwrap_or((empty_h, true));
+            let both_unchanged = left_u && right_u;
+            let node_addr =
+                LedgerAddress::from_index(ledger::AccountIndex(base_idx + k as u64), node_depth);
+
+            if left_fp == empty_h && right_fp == empty_h {
+                next_level[k] = (empty_next, both_unchanged);
+                if !both_unchanged {
+                    computed_inner.push((node_addr, empty_next));
+                }
+                continue;
+            }
+
+            if both_unchanged && parent_cache.is_some() {
+                cache_lookup_addrs.push(node_addr.clone());
+                cache_lookup_meta.push((k, node_addr, left_fp, right_fp));
+                continue;
+            }
+
+            to_hash.push((k, node_addr, left_fp, right_fp));
+        }
+
+        if let Some(mask) = parent_cache {
+            if !cache_lookup_addrs.is_empty() {
+                let mut cached = vec![None; cache_lookup_addrs.len()];
+                mask.fill_cached_hashes_or_parent(&cache_lookup_addrs, &mut cached);
+                for ((k, node_addr, left_fp, right_fp), fp_opt) in
+                    cache_lookup_meta.into_iter().zip(cached)
+                {
+                    if let Some(fp) = fp_opt {
+                        next_level[k] = (fp, true);
+                    } else {
+                        to_hash.push((k, node_addr, left_fp, right_fp));
+                    }
+                }
+            }
+        }
+
+        let hashed: Vec<(usize, LedgerAddress, Fp)> =
+            if to_hash.len() >= 8 && mina_core::thread::is_rayon_pool_ready() {
+                to_hash
+                    .into_par_iter()
+                    .map(|(k, addr, l, r)| (k, addr, V2::hash_node(h, l, r)))
+                    .collect()
+            } else {
+                to_hash
+                    .into_iter()
+                    .map(|(k, addr, l, r)| (k, addr, V2::hash_node(h, l, r)))
+                    .collect()
+            };
+
+        for (k, addr, fp) in hashed {
+            next_level[k] = (fp, false);
+            computed_inner.push((addr, fp));
+        }
+
+        level = next_level;
+    }
+
+    let root_fp = level
+        .first()
+        .map(|&(fp, _)| fp)
+        .unwrap_or_else(|| super::ledger_empty_fp_at_height(height));
+    (root_fp, computed_inner)
+}
+
+/// Snapshots cached inner hashes for unchanged subtrees on the ledger thread
+/// so Rayon workers can compute delta Merkle hashes without ever touching a
+/// `Mask` (`Mask::with` uses `try_lock().expect("lock failed")`).
+fn snapshot_subtree_inner_hashes(
+    mask: &Mask,
+    parent: &LedgerAddress,
+    height: usize,
+    cached_leaf_hashes: &[Option<Fp>],
+) -> BTreeMap<LedgerAddress, Fp> {
+    if cached_leaf_hashes.is_empty() || height == 0 {
+        return BTreeMap::new();
+    }
+    let first = parent.to_index().0 << height;
+    let mut unchanged: Vec<bool> = cached_leaf_hashes.iter().map(|c| c.is_some()).collect();
+    let mut addrs = Vec::with_capacity(cached_leaf_hashes.len());
+    for h in 0..height {
+        let node_depth = LEDGER_DEPTH - 1 - h;
+        let base_idx = first >> (h + 1);
+        let n_pairs = unchanged.len().div_ceil(2);
+        let mut next = Vec::with_capacity(n_pairs);
+        for k in 0..n_pairs {
+            let left_u = unchanged[2 * k];
+            let right_u = unchanged.get(2 * k + 1).copied().unwrap_or(true);
+            let both_u = left_u && right_u;
+            next.push(both_u);
+            if both_u {
+                addrs.push(LedgerAddress::from_index(
+                    ledger::AccountIndex(base_idx + k as u64),
+                    node_depth,
+                ));
+            }
+        }
+        unchanged = next;
+    }
+    if addrs.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut cached = vec![None; addrs.len()];
+    mask.fill_cached_hashes_or_parent(&addrs, &mut cached);
+    addrs
+        .into_iter()
+        .zip(cached)
+        .filter_map(|(addr, fp)| fp.map(|fp| (addr, fp)))
+        .collect()
+}
+
+/// Serial variant of [`subtree_hashes_parallel`] for batch-parallel sync where
+/// many 64-account subtrees are processed concurrently across Rayon workers
+/// without intra-batch work-stealing barriers or shared `Mask` access.
+fn subtree_hashes_serial(
+    parent: &LedgerAddress,
+    leaf_hashes: &[(Fp, bool)],
+    height: usize,
+    parent_cache: Option<&BTreeMap<LedgerAddress, Fp>>,
+) -> (Fp, Vec<(LedgerAddress, Fp)>) {
+    use ledger::{TreeVersion, V2};
+
+    if leaf_hashes.is_empty() {
+        return (super::ledger_empty_fp_at_height(height), Vec::new());
+    }
+    if height == 0 {
+        return (leaf_hashes[0].0, Vec::new());
+    }
+
+    let first = parent.to_index().0 << height;
+    let mut level: Vec<(Fp, bool)> = leaf_hashes.to_vec();
+    let mut computed_inner: Vec<(LedgerAddress, Fp)> = Vec::with_capacity(leaf_hashes.len());
+
+    for h in 0..height {
+        let empty_h = super::ledger_empty_fp_at_height(h);
+        let empty_next = super::ledger_empty_fp_at_height(h + 1);
+        let node_depth = LEDGER_DEPTH - 1 - h;
+        let base_idx = first >> (h + 1);
+        let n_pairs = level.len().div_ceil(2);
+
+        let mut next_level: Vec<(Fp, bool)> = vec![(empty_next, true); n_pairs];
+
+        for k in 0..n_pairs {
+            let (left_fp, left_u) = level[2 * k];
+            let (right_fp, right_u) = level.get(2 * k + 1).copied().unwrap_or((empty_h, true));
+            let both_unchanged = left_u && right_u;
+            let node_addr =
+                LedgerAddress::from_index(ledger::AccountIndex(base_idx + k as u64), node_depth);
+
+            if left_fp == empty_h && right_fp == empty_h {
+                next_level[k] = (empty_next, both_unchanged);
+                if !both_unchanged {
+                    computed_inner.push((node_addr, empty_next));
+                }
+                continue;
+            }
+
+            if both_unchanged {
+                if let Some(fp) = parent_cache.and_then(|cache| cache.get(&node_addr).copied()) {
+                    next_level[k] = (fp, true);
+                    continue;
+                }
+            }
+
+            let fp = V2::hash_node(h, left_fp, right_fp);
+            next_level[k] = (fp, false);
+            computed_inner.push((node_addr, fp));
+        }
+
+        level = next_level;
+    }
+
+    let root_fp = level
+        .first()
+        .map(|&(fp, _)| fp)
+        .unwrap_or_else(|| super::ledger_empty_fp_at_height(height));
+    (root_fp, computed_inner)
+}
+
+pub(super) struct PreparedUnattachedSubtree {
+    pub(super) accounts: Vec<Box<Account>>,
+    pub(super) leaf_hashes: Vec<(Fp, bool)>,
+    pub(super) computed_inner: Vec<(LedgerAddress, Fp)>,
+    pub(super) answer_hash: LedgerHash,
+}
+
+pub(super) struct PreparedDeltaHashes {
+    pub(super) accounts: Vec<Account>,
+    pub(super) leaf_hashes: Vec<(Fp, bool)>,
+    pub(super) precomputed_inner: (Fp, Vec<(LedgerAddress, Fp)>),
+    pub(super) destructive: bool,
+}
+
+pub(super) enum ConvertedAccountsOutcome {
+    Done(Result<LedgerHash, String>),
+    NeedFullHash {
+        accounts: Vec<Account>,
+    },
+    NeedDeltaHash {
+        accounts: Vec<Account>,
+        account_unchanged: Vec<bool>,
+        cached_leaf_hashes: Vec<Option<Fp>>,
+        cached_inner_hashes: BTreeMap<LedgerAddress, Fp>,
+        destructive: bool,
+    },
+}
+
+pub(super) fn prepare_unattached_subtree_serial(
+    parent: &LedgerAddress,
+    accounts: Vec<v2::MinaBaseAccountBinableArgStableV2>,
+) -> Result<PreparedUnattachedSubtree, String> {
+    let height = LEDGER_DEPTH
+        .checked_sub(parent.length())
+        .ok_or("Address deeper than the ledger")?;
+    let capacity = 1u64 << height;
+    if accounts.len() as u64 > capacity {
+        return Err("Too many accounts for subtree".into());
+    }
+    let mut boxed = Vec::with_capacity(accounts.len());
+    let mut leaf_hashes = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        let account: Box<Account> = Box::new((&account).try_into().map_err(error_to_string)?);
+        let fp = account.hash();
+        boxed.push(account);
+        leaf_hashes.push((fp, false));
+    }
+    let (root_fp, computed_inner) = subtree_hashes_serial(parent, &leaf_hashes, height, None);
+    Ok(PreparedUnattachedSubtree {
+        accounts: boxed,
+        leaf_hashes,
+        computed_inner,
+        answer_hash: LedgerHash::from_fp(root_fp),
+    })
+}
+
+pub(super) fn hash_unattached_accounts_serial(
+    parent: &LedgerAddress,
+    accounts: Vec<Account>,
+) -> Result<PreparedUnattachedSubtree, String> {
+    let height = LEDGER_DEPTH
+        .checked_sub(parent.length())
+        .ok_or("Address deeper than the ledger")?;
+    let mut boxed = Vec::with_capacity(accounts.len());
+    let mut leaf_hashes = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        let fp = account.hash();
+        boxed.push(Box::new(account));
+        leaf_hashes.push((fp, false));
+    }
+    let (root_fp, computed_inner) = subtree_hashes_serial(parent, &leaf_hashes, height, None);
+    Ok(PreparedUnattachedSubtree {
+        accounts: boxed,
+        leaf_hashes,
+        computed_inner,
+        answer_hash: LedgerHash::from_fp(root_fp),
+    })
+}
+
+pub(super) fn convert_wire_accounts_serial(
+    parent: &LedgerAddress,
+    accounts: Vec<v2::MinaBaseAccountBinableArgStableV2>,
+) -> Result<Vec<Account>, String> {
+    let height = LEDGER_DEPTH
+        .checked_sub(parent.length())
+        .ok_or("Address deeper than the ledger")?;
+    let capacity = 1u64 << height;
+    if accounts.len() as u64 > capacity {
+        return Err("Too many accounts for subtree".into());
+    }
+    accounts
+        .into_iter()
+        .map(|account| (&account).try_into().map_err(error_to_string))
+        .collect()
+}
+
+pub(super) fn hash_delta_leaves_serial(
+    parent: &LedgerAddress,
+    expected_hash: &LedgerHash,
+    accounts: Vec<Account>,
+    cached_leaf_hashes: Vec<Option<Fp>>,
+    cached_inner_hashes: BTreeMap<LedgerAddress, Fp>,
+    destructive: bool,
+) -> Result<Option<PreparedDeltaHashes>, String> {
+    let height = LEDGER_DEPTH
+        .checked_sub(parent.length())
+        .ok_or("Address deeper than the ledger")?;
+    let leaf_hashes: Vec<(Fp, bool)> = if destructive {
+        accounts
+            .iter()
+            .map(|account| (account.hash(), false))
+            .collect()
+    } else {
+        cached_leaf_hashes
+            .into_iter()
+            .enumerate()
+            .map(|(i, cached)| match cached {
+                Some(fp) => (fp, true),
+                None => (accounts[i].hash(), false),
+            })
+            .collect()
+    };
+    let (root_fp, computed_inner) = subtree_hashes_serial(
+        parent,
+        &leaf_hashes,
+        height,
+        (!destructive).then_some(&cached_inner_hashes),
+    );
+    if &LedgerHash::from_fp(root_fp) != expected_hash {
+        return Ok(None);
+    }
+    Ok(Some(PreparedDeltaHashes {
+        accounts,
+        leaf_hashes,
+        precomputed_inner: (root_fp, computed_inner),
+        destructive,
+    }))
 }
 
 fn error_to_string(e: InvalidBigInt) -> String {
@@ -277,6 +621,9 @@ pub struct LedgerCtx {
     /// The delegating accounts of each frozen epoch ledger, for delegator
     /// lookups that read only those accounts (PC3a).
     delegate_index: BTreeMap<LedgerHash, Arc<super::delegate_index::DelegateIndex>>,
+    /// Per-node cache of pre-converted staged ledger diffs for prefetched
+    /// bootstrap blocks. Generation-tagged and byte-bounded.
+    preconverted_diffs: Arc<std::sync::Mutex<PreconvertedDiffCache>>,
     /// Tests: the root snarked ledger's refreeze and detach thresholds,
     /// instead of [`ledger::database::disk::refreeze_threshold`] and
     /// [`root_detach_threshold`].
@@ -318,6 +665,7 @@ impl LedgerCtx {
         self.token_owners = None;
         self.epoch_delegatees = Default::default();
         self.delegate_index.clear();
+        self.clear_preconverted_diffs();
     }
 
     pub(super) fn memory_debug(&self) -> serde_json::Value {
@@ -758,6 +1106,27 @@ impl LedgerCtx {
         event_sender: mina_core::channels::mpsc::UnboundedSender<crate::event_source::Event>,
     ) {
         self.event_sender = Some(event_sender);
+    }
+
+    pub(super) fn has_event_sender(&self) -> bool {
+        self.event_sender.is_some()
+    }
+
+    pub(super) fn sync_ledger_has_parent(&self, hash: &LedgerHash) -> Option<bool> {
+        self.sync
+            .snarked_ledgers
+            .get(hash)
+            .map(|mask| mask.get_parent().is_some())
+    }
+
+    pub(super) fn preconverted_diffs_handle(&self) -> Arc<std::sync::Mutex<PreconvertedDiffCache>> {
+        self.preconverted_diffs.clone()
+    }
+
+    pub(super) fn clear_preconverted_diffs(&self) {
+        if let Ok(mut guard) = self.preconverted_diffs.lock() {
+            guard.clear();
+        }
     }
 
     pub(super) fn send_event(&self, event: LedgerEvent) {
@@ -1514,60 +1883,322 @@ impl LedgerCtx {
         if accounts.len() as u64 > capacity {
             return Err("Too many accounts for subtree".into());
         }
-        let accounts: Vec<Box<Account>> = accounts
-            .into_iter()
-            .map(|account| Ok(Box::new((&account).try_into()?)))
-            .collect::<Result<Vec<_>, InvalidBigInt>>()
-            .map_err(error_to_string)?;
-        // Hashing the accounts is most of the work of syncing a ledger, about
-        // 1 ms each in the browser, so hash them in parallel and seed the
-        // leaf hashes, leaving only the inner nodes to hash here.
-        let hashes: Vec<_> = accounts.par_iter().map(|account| account.hash()).collect();
-        let answer_hash = if hashes.is_empty() {
-            // Clearing large empty ranges must not rehash every empty level.
-            super::ledger_empty_hash_at_depth(parent.length())
+        let has_parent = mask.get_parent().is_some();
+        let first = parent.to_index().0 << height;
+
+        // Fast path for clearing an empty subtree: avoid rehashing empty levels.
+        if accounts.is_empty() {
+            let answer_hash = super::ledger_empty_hash_at_depth(parent.length());
+            if &answer_hash != expected_hash {
+                return Ok(answer_hash);
+            }
+            if has_parent {
+                let end = (first + capacity).min(mask.num_accounts() as u64);
+                let destructive = (first..end)
+                    .any(|index| mask.get_at_index(ledger::AccountIndex(index)).is_some());
+                if destructive {
+                    mask = mask.copy_independent();
+                    self.sync
+                        .snarked_ledgers
+                        .insert(snarked_ledger_hash, mask.clone());
+                }
+            }
+            mask.set_all_accounts_rooted_at(parent.clone(), &[])
+                .map_err(|_| "Failed when setting accounts".to_owned())?;
+            mask.set_or_replace_cached_hash_unchecked(
+                parent,
+                super::ledger_empty_fp_at_height(height),
+            );
+            return Ok(answer_hash);
+        }
+
+        // On an empty/unattached base ledger (e.g. StakingEpoch cold sync),
+        // convert wire accounts and compute their Poseidon leaf hashes in one
+        // parallel pass so each converted `Account` is hashed hot in cache.
+        if !has_parent {
+            let pairs: Vec<(Box<Account>, (Fp, bool))> =
+                if accounts.len() >= 8 && mina_core::thread::is_rayon_pool_ready() {
+                    accounts
+                        .into_par_iter()
+                        .map(|account| {
+                            let account: Box<Account> = Box::new((&account).try_into()?);
+                            let fp = account.hash();
+                            Ok((account, (fp, false)))
+                        })
+                        .collect::<Result<Vec<_>, InvalidBigInt>>()
+                        .map_err(error_to_string)?
+                } else {
+                    accounts
+                        .into_iter()
+                        .map(|account| {
+                            let account: Box<Account> = Box::new((&account).try_into()?);
+                            let fp = account.hash();
+                            Ok((account, (fp, false)))
+                        })
+                        .collect::<Result<Vec<_>, InvalidBigInt>>()
+                        .map_err(error_to_string)?
+                };
+            let (accounts, leaf_hashes): (Vec<Box<Account>>, Vec<(Fp, bool)>) =
+                pairs.into_iter().unzip();
+            let (root_fp, computed_inner) =
+                subtree_hashes_parallel(parent, &leaf_hashes, height, None);
+            let answer_hash = LedgerHash::from_fp(root_fp);
+            if &answer_hash != expected_hash {
+                return Ok(answer_hash);
+            }
+            mask.set_subtree_accounts_and_hashes(
+                parent.clone(),
+                &accounts,
+                &leaf_hashes,
+                &computed_inner,
+            )
+            .map_err(|_| "Failed when setting accounts".to_owned())?;
+            return Ok(answer_hash);
+        }
+
+        let accounts: Vec<Account> =
+            if accounts.len() >= 16 && mina_core::thread::is_rayon_pool_ready() {
+                accounts
+                    .into_par_iter()
+                    .map(|account| (&account).try_into())
+                    .collect::<Result<Vec<_>, InvalidBigInt>>()
+                    .map_err(error_to_string)?
+            } else {
+                accounts
+                    .into_iter()
+                    .map(|account| (&account).try_into())
+                    .collect::<Result<Vec<_>, InvalidBigInt>>()
+                    .map_err(error_to_string)?
+            };
+
+        // Masks cannot hide a removed parent account, and removing through
+        // one would mutate the source ledger. Inspect the existing subtree in
+        // a single lock pass without cloning existing accounts so unchanged
+        // slots skip both Poseidon hashing and redundant mask writes.
+        let (destructive, account_unchanged, cached_leaf_hashes) =
+            mask.diff_subtree_accounts(first, capacity, &accounts);
+
+        let delta_reuse = !destructive;
+
+        let leaf_hashes: Vec<(Fp, bool)> = if delta_reuse {
+            let mut results: Vec<Option<(Fp, bool)>> = vec![None; accounts.len()];
+            let mut to_hash: Vec<usize> = Vec::new();
+            for (i, cached) in cached_leaf_hashes.into_iter().enumerate() {
+                if let Some(fp) = cached {
+                    results[i] = Some((fp, true));
+                } else {
+                    to_hash.push(i);
+                }
+            }
+            let hashed: Vec<(usize, Fp)> =
+                if to_hash.len() >= 4 && mina_core::thread::is_rayon_pool_ready() {
+                    to_hash
+                        .into_par_iter()
+                        .map(|i| (i, accounts[i].hash()))
+                        .collect()
+                } else {
+                    to_hash
+                        .into_iter()
+                        .map(|i| (i, accounts[i].hash()))
+                        .collect()
+                };
+            for (i, fp) in hashed {
+                results[i] = Some((fp, false));
+            }
+            results.into_iter().map(Option::unwrap).collect()
+        } else if accounts.len() >= 4 && mina_core::thread::is_rayon_pool_ready() {
+            accounts
+                .par_iter()
+                .map(|account| (account.hash(), false))
+                .collect()
         } else {
-            LedgerHash::from_fp(subtree_hash(hashes.clone(), height))
+            accounts
+                .iter()
+                .map(|account| (account.hash(), false))
+                .collect()
         };
+
+        let (root_fp, computed_inner) =
+            subtree_hashes_parallel(parent, &leaf_hashes, height, delta_reuse.then_some(&mask));
+        let answer_hash = LedgerHash::from_fp(root_fp);
         if &answer_hash != expected_hash {
             return Ok(answer_hash);
         }
-        // Masks cannot hide a removed parent account, and removing through
-        // one would mutate the source ledger. Keep the normal delta-sync
-        // fast path; materialize only when a verified answer displaces an
-        // identifier or clears occupied leaves in a reused ledger.
+
+        if delta_reuse {
+            mask.apply_subtree_delta(
+                first,
+                accounts,
+                &account_unchanged,
+                &leaf_hashes,
+                &computed_inner,
+            );
+        } else {
+            mask = mask.copy_independent();
+            self.sync
+                .snarked_ledgers
+                .insert(snarked_ledger_hash, mask.clone());
+            let boxed: Vec<Box<Account>> = accounts.into_iter().map(Box::new).collect();
+            mask.set_subtree_accounts_and_hashes(
+                parent.clone(),
+                &boxed,
+                &leaf_hashes,
+                &computed_inner,
+            )
+            .map_err(|_| "Failed when setting accounts".to_owned())?;
+        }
+
+        Ok(answer_hash)
+    }
+
+    pub(super) fn apply_prepared_unattached_subtree(
+        &mut self,
+        snarked_ledger_hash: LedgerHash,
+        parent: &LedgerAddress,
+        expected_hash: &LedgerHash,
+        prepared: PreparedUnattachedSubtree,
+    ) -> Result<LedgerHash, String> {
+        let mut mask = self.pending_sync_snarked_ledger_mask(&snarked_ledger_hash)?;
         if mask.get_parent().is_some() {
-            let first = parent
-                .iter_children(LEDGER_DEPTH)
-                .next()
-                .ok_or("Invalid subtree")?
-                .to_index()
-                .0;
-            let end = (first + capacity).min(mask.num_accounts() as u64);
-            let destructive = (first..end).any(|index| {
-                mask.get_at_index(ledger::AccountIndex(index))
-                    .is_some_and(|old| {
-                        accounts
-                            .get((index - first) as usize)
-                            .is_none_or(|new| new.id() != old.id())
-                    })
-            });
-            if destructive {
+            return Err("Expected unattached sync ledger".to_owned());
+        }
+        if &prepared.answer_hash != expected_hash {
+            return Ok(prepared.answer_hash);
+        }
+        mask.set_subtree_accounts_and_hashes(
+            parent.clone(),
+            &prepared.accounts,
+            &prepared.leaf_hashes,
+            &prepared.computed_inner,
+        )
+        .map_err(|_| "Failed when setting accounts".to_owned())?;
+        Ok(prepared.answer_hash)
+    }
+
+    pub(super) fn prepare_or_apply_converted_accounts(
+        &mut self,
+        snarked_ledger_hash: LedgerHash,
+        parent: &LedgerAddress,
+        expected_hash: &LedgerHash,
+        accounts: Vec<Account>,
+    ) -> ConvertedAccountsOutcome {
+        let mut mask = match self.pending_sync_snarked_ledger_mask(&snarked_ledger_hash) {
+            Ok(mask) => mask,
+            Err(err) => return ConvertedAccountsOutcome::Done(Err(err)),
+        };
+        let Some(height) = LEDGER_DEPTH.checked_sub(parent.length()) else {
+            return ConvertedAccountsOutcome::Done(Err("Address deeper than the ledger".into()));
+        };
+        let capacity = 1u64 << height;
+        if accounts.len() as u64 > capacity {
+            return ConvertedAccountsOutcome::Done(Err("Too many accounts for subtree".into()));
+        }
+        let has_parent = mask.get_parent().is_some();
+        let first = parent.to_index().0 << height;
+
+        if accounts.is_empty() {
+            let answer_hash = super::ledger_empty_hash_at_depth(parent.length());
+            if &answer_hash != expected_hash {
+                return ConvertedAccountsOutcome::Done(Ok(answer_hash));
+            }
+            if has_parent {
+                let end = (first + capacity).min(mask.num_accounts() as u64);
+                let destructive = (first..end)
+                    .any(|index| mask.get_at_index(ledger::AccountIndex(index)).is_some());
+                if destructive {
+                    mask = mask.copy_independent();
+                    self.sync
+                        .snarked_ledgers
+                        .insert(snarked_ledger_hash, mask.clone());
+                }
+            }
+            if mask
+                .set_all_accounts_rooted_at(parent.clone(), &[])
+                .is_err()
+            {
+                return ConvertedAccountsOutcome::Done(Err(
+                    "Failed when setting accounts".to_owned()
+                ));
+            }
+            mask.set_or_replace_cached_hash_unchecked(
+                parent,
+                super::ledger_empty_fp_at_height(height),
+            );
+            return ConvertedAccountsOutcome::Done(Ok(answer_hash));
+        }
+
+        if !has_parent {
+            return ConvertedAccountsOutcome::NeedFullHash { accounts };
+        }
+
+        let (destructive, account_unchanged, cached_leaf_hashes) =
+            mask.diff_subtree_accounts(first, capacity, &accounts);
+
+        if destructive {
+            return ConvertedAccountsOutcome::NeedDeltaHash {
+                accounts,
+                account_unchanged,
+                cached_leaf_hashes,
+                cached_inner_hashes: BTreeMap::new(),
+                destructive: true,
+            };
+        }
+
+        let cached_inner_hashes =
+            snapshot_subtree_inner_hashes(&mask, parent, height, &cached_leaf_hashes);
+
+        ConvertedAccountsOutcome::NeedDeltaHash {
+            accounts,
+            account_unchanged,
+            cached_leaf_hashes,
+            cached_inner_hashes,
+            destructive: false,
+        }
+    }
+
+    pub(super) fn apply_delta_hashed(
+        &mut self,
+        snarked_ledger_hash: LedgerHash,
+        parent: &LedgerAddress,
+        expected_hash: &LedgerHash,
+        account_unchanged: &[bool],
+        prepared: PreparedDeltaHashes,
+    ) -> Result<LedgerHash, String> {
+        let mut mask = self.pending_sync_snarked_ledger_mask(&snarked_ledger_hash)?;
+        let height = LEDGER_DEPTH
+            .checked_sub(parent.length())
+            .ok_or("Address deeper than the ledger")?;
+        let first = parent.to_index().0 << height;
+        let (root_fp, computed_inner) = prepared.precomputed_inner;
+        let answer_hash = LedgerHash::from_fp(root_fp);
+        if &answer_hash != expected_hash {
+            return Ok(answer_hash);
+        }
+        if !prepared.destructive {
+            mask.apply_subtree_delta(
+                first,
+                prepared.accounts,
+                account_unchanged,
+                &prepared.leaf_hashes,
+                &computed_inner,
+            );
+        } else {
+            if mask.get_parent().is_some() {
                 mask = mask.copy_independent();
                 self.sync
                     .snarked_ledgers
                     .insert(snarked_ledger_hash, mask.clone());
             }
-        }
-        mask.set_all_accounts_rooted_at(parent.clone(), &accounts)
+            let boxed: Vec<Box<Account>> = prepared.accounts.into_iter().map(Box::new).collect();
+            mask.set_subtree_accounts_and_hashes(
+                parent.clone(),
+                &boxed,
+                &prepared.leaf_hashes,
+                &computed_inner,
+            )
             .map_err(|_| "Failed when setting accounts".to_owned())?;
-        for (leaf, hash) in parent.iter_children(LEDGER_DEPTH).zip(hashes) {
-            mask.set_cached_hash_unchecked(&leaf, hash);
         }
-
-        let computed_hash = LedgerHash::from_fp(mask.get_inner_hash_at_addr(parent.clone())?);
-
-        Ok(computed_hash)
+        Ok(answer_hash)
     }
 
     /// Rebuilds the root's staged ledger from the synced root snarked ledger
@@ -1607,7 +2238,7 @@ impl LedgerCtx {
         pred_block: AppliedBlock,
         skip_verification: Option<SkipVerification>,
     ) -> Result<BlockApplyResult, String> {
-        self.block_apply_with(block, pred_block, skip_verification, false)
+        self.block_apply_with(block, pred_block, skip_verification, false, false)
             .map_err(|error| error.to_string())
     }
 
@@ -1621,6 +2252,7 @@ impl LedgerCtx {
         pred_block: AppliedBlock,
         skip_verification: Option<SkipVerification>,
         _restored: bool,
+        body_validated: bool,
     ) -> Result<BlockApplyResult, BlockApplyError> {
         // Catch-up blocks bypass gossip prevalidation. Enforce the same stop
         // policy before applying any ledger changes, even with proof checks off.
@@ -1635,21 +2267,31 @@ impl LedgerCtx {
             pred_staged_ledger_hash = pred_block.merkle_root_hash().to_string(),
             staged_ledger_hash = block.merkle_root_hash().to_string(),
         );
-        // OCaml skips this only for blocks loaded from its own persistence;
-        // here even catch-up blocks applied with `SkipVerification::All` and
-        // our own blocks are checked, as it costs little next to applying.
-        let started = redux::Instant::now();
-        let body_result = crate::transition_frontier::body_reference::validate_body_reference(
-            block.block.as_ref(),
-        );
-        self.send_event(LedgerEvent::Verification(
-            crate::verification::VerificationUpdate::Body {
-                block: crate::verification::BlockIdentity::new(&block),
-                passed: body_result.is_ok(),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            },
-        ));
-        body_result.map_err(|error| format!("{error:?}"))?;
+        if body_validated {
+            self.send_event(LedgerEvent::Verification(
+                crate::verification::VerificationUpdate::Body {
+                    block: crate::verification::BlockIdentity::new(&block),
+                    passed: true,
+                    elapsed_ms: 0.0,
+                },
+            ));
+        } else {
+            // OCaml skips this only for blocks loaded from its own persistence;
+            // here even catch-up blocks applied with `SkipVerification::All` and
+            // our own blocks are checked, as it costs little next to applying.
+            let started = redux::Instant::now();
+            let body_result = crate::transition_frontier::body_reference::validate_body_reference(
+                block.block.as_ref(),
+            );
+            self.send_event(LedgerEvent::Verification(
+                crate::verification::VerificationUpdate::Body {
+                    block: crate::verification::BlockIdentity::new(&block),
+                    passed: body_result.is_ok(),
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+            ));
+            body_result.map_err(|error| format!("{error:?}"))?;
+        }
 
         let mut staged_ledger = self
             .staged_ledger_mut(pred_block.staged_ledger_hashes())
@@ -1671,9 +2313,17 @@ impl LedgerCtx {
             .map_err(error_to_string)?;
         let supercharge_coinbase = consensus_state.supercharge_coinbase;
 
-        let diff: Diff = (&block.body().staged_ledger_diff)
-            .try_into()
-            .map_err(error_to_string)?;
+        let diff: Diff = match self
+            .preconverted_diffs
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.take(&block))
+        {
+            Some(diff) => diff,
+            None => (&block.body().staged_ledger_diff)
+                .try_into()
+                .map_err(error_to_string)?,
+        };
 
         let prev_protocol_state: ledger::proofs::block::ProtocolState =
             prev_protocol_state.try_into().map_err(error_to_string)?;
@@ -1898,6 +2548,7 @@ impl LedgerCtx {
             new_root.staged_ledger_hashes(),
             new_root.snarked_ledger_hash(),
         )?;
+        self.clear_preconverted_diffs();
 
         let needed_protocol_states = self
             .staged_ledger_mut(new_root.staged_ledger_hashes())
@@ -2952,11 +3603,12 @@ fn staged_ledger_reconstruct(
     let ledger = snarked_ledger.make_child();
 
     let mut result = if let Some(parts) = &parts {
-        let states = parts
-            .needed_blocks
+        let hashes = parts.needed_block_hashes()?;
+        let states: BTreeMap<Fp, _> = hashes
             .iter()
-            .map(|state| Ok((state.try_hash()?.to_field()?, state.clone())))
-            .collect::<Result<BTreeMap<Fp, _>, _>>()?;
+            .copied()
+            .zip(parts.needed_blocks.iter().cloned())
+            .collect();
         // Checked with the parts too; an error here if they ever come
         // another way.
         if let Some(missing) = parts
@@ -3044,6 +3696,16 @@ pub trait LedgerService: redux::Service {
         } else {
             self.ledger_manager().call(request);
         }
+    }
+
+    fn preconvert_block_diff(&self, block: ArcBlockWithHash) {
+        if !self.force_sync_calls() {
+            self.ledger_manager().preconvert_block_diff(block);
+        }
+    }
+
+    fn clear_preconverted_diffs(&self) {
+        self.ledger_manager().clear_preconverted_diffs();
     }
 }
 
@@ -3183,6 +3845,82 @@ fn staking_delegate(account: &ledger::Account) -> Option<&CompressedPubKey> {
     } else {
         None
     }
+}
+
+const MAX_PRECONVERTED_DIFF_ENTRIES: usize = 384;
+const MAX_PRECONVERTED_DIFF_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct PreconvertedDiffCache {
+    generation: u64,
+    total_bytes: usize,
+    entries: BTreeMap<StateHash, (std::sync::Weak<v2::MinaBlockBlockStableV2>, usize, Diff)>,
+}
+
+impl PreconvertedDiffCache {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.total_bytes = 0;
+        self.entries.clear();
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        generation: u64,
+        block: &ArcBlockWithHash,
+        est_bytes: usize,
+        diff: Diff,
+    ) {
+        if self.generation != generation || self.entries.contains_key(block.hash()) {
+            return;
+        }
+        if self.entries.len() >= MAX_PRECONVERTED_DIFF_ENTRIES
+            || self.total_bytes.saturating_add(est_bytes) > MAX_PRECONVERTED_DIFF_BYTES
+        {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(est_bytes);
+        self.entries.insert(
+            block.hash().clone(),
+            (std::sync::Arc::downgrade(&block.block), est_bytes, diff),
+        );
+    }
+
+    pub(super) fn take(&mut self, block: &ArcBlockWithHash) -> Option<Diff> {
+        let (weak, est_bytes, diff) = self.entries.remove(block.hash())?;
+        self.total_bytes = self.total_bytes.saturating_sub(est_bytes);
+        weak.upgrade()
+            .filter(|cached| std::sync::Arc::ptr_eq(cached, &block.block))
+            .map(|_| diff)
+    }
+}
+
+pub(super) fn estimate_staged_ledger_diff_bytes(diff: &v2::StagedLedgerDiffDiffStableV2) -> usize {
+    use mina_p2p_messages::binprot::BinProtWrite;
+
+    struct CountingWriter(usize);
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = CountingWriter(0);
+    if diff.binprot_write(&mut counter).is_err() {
+        return MAX_PRECONVERTED_DIFF_BYTES;
+    }
+    // Decoded heap structures (including zkApp proofs) are larger than wire
+    // binprot; charge 2x wire bytes plus fixed per-entry overhead.
+    counter.0.saturating_mul(2).saturating_add(4096)
 }
 
 #[cfg(test)]
@@ -3543,6 +4281,7 @@ mod tests {
                 },
                 skip_verification: true,
                 restored: false,
+                body_validated: false,
             },
         );
         let LedgerWriteResponse::BlockApply {
@@ -3659,6 +4398,7 @@ mod tests {
                 pred_block: pred.clone(),
                 skip_verification: true,
                 restored: false,
+                body_validated: false,
             },
         );
         let LedgerWriteResponse::BlockApply {
@@ -3684,6 +4424,7 @@ mod tests {
                 pred_block: pred,
                 skip_verification: true,
                 restored: false,
+                body_validated: false,
             },
         );
         assert!(
@@ -3849,6 +4590,105 @@ mod tests {
         assert_eq!(answer, expected);
         let mask = ctx.pending_sync_snarked_ledger_mask(&root).unwrap();
         assert_eq!(mask.get_all_accounts_rooted_at(parent).unwrap().len(), 3);
+    }
+
+    /// Syncing a child ledger over a copied parent mask reuses unchanged
+    /// accounts and hashes, matches a fresh full-rehash ledger's root, and
+    /// leaves the parent ledger untouched.
+    #[test]
+    fn attached_mask_delta_reuse_matches_fresh_ledger_and_preserves_parent() {
+        let key = CompressedPubKey::from_address(
+            "B62qnzbXmRNo9q32n4SNu2mpB8e7FYYLH8NmaX6oFCBYjjQ8SbD7uzV",
+        )
+        .unwrap();
+        let make_account = |i: u64, bal: u64| {
+            Account::create_with(
+                AccountId::new(key.clone(), TokenId::from(i + 1)),
+                ledger::scan_state::currency::Balance::from_u64(bal),
+            )
+        };
+        let parent_accounts: Vec<Account> = (0..64u64).map(|i| make_account(i, i + 10)).collect();
+        let mut child_accounts = parent_accounts.clone();
+        // Modify 2 of 64 accounts, mirroring epoch-to-epoch churn.
+        child_accounts[3] = make_account(3, 9999);
+        child_accounts[57] = make_account(57, 8888);
+
+        let mut expected_parent = Mask::new_root(Database::create(LEDGER_DEPTH as u8));
+        for account in &parent_accounts {
+            expected_parent
+                .get_or_create_account(account.id(), account.clone())
+                .unwrap();
+        }
+        let parent_root = LedgerHash::from_fp(expected_parent.merkle_root());
+
+        let mut expected_child = Mask::new_root(Database::create(LEDGER_DEPTH as u8));
+        for account in &child_accounts {
+            expected_child
+                .get_or_create_account(account.id(), account.clone())
+                .unwrap();
+        }
+        let parent_addr = LedgerAddress::first(LEDGER_DEPTH - 6);
+        let expected_subtree = LedgerHash::from_fp(
+            expected_child
+                .get_inner_hash_at_addr(parent_addr.clone())
+                .unwrap(),
+        );
+        let child_root = LedgerHash::from_fp(expected_child.merkle_root());
+        let wire = |accounts: &[Account]| accounts.iter().map(Into::into).collect::<Vec<_>>();
+
+        let mut ctx = LedgerCtx::default();
+        ctx.sync.snarked_ledger_mut(parent_root.clone()).unwrap();
+        let parent_subtree = LedgerHash::from_fp(
+            expected_parent
+                .get_inner_hash_at_addr(parent_addr.clone())
+                .unwrap(),
+        );
+        assert_eq!(
+            ctx.accounts_set(
+                parent_root.clone(),
+                &parent_addr,
+                &parent_subtree,
+                wire(&parent_accounts),
+            )
+            .unwrap(),
+            parent_subtree
+        );
+        ctx.compute_snarked_ledger_hashes(&parent_root).unwrap();
+
+        // Attach a child mask over the synced parent ledger, matching
+        // `copy_for_sync` when a disk ledger directory is configured.
+        let parent_mask_for_child = ctx.pending_sync_snarked_ledger_mask(&parent_root).unwrap();
+        ctx.sync
+            .snarked_ledgers
+            .insert(child_root.clone(), parent_mask_for_child.make_child());
+        assert!(ctx
+            .pending_sync_snarked_ledger_mask(&child_root)
+            .unwrap()
+            .get_parent()
+            .is_some());
+        assert_eq!(
+            ctx.accounts_set(
+                child_root.clone(),
+                &parent_addr,
+                &expected_subtree,
+                wire(&child_accounts),
+            )
+            .unwrap(),
+            expected_subtree
+        );
+        ctx.compute_snarked_ledger_hashes(&child_root).unwrap();
+
+        let mut child_mask = ctx.pending_sync_snarked_ledger_mask(&child_root).unwrap();
+        assert_eq!(LedgerHash::from_fp(child_mask.merkle_root()), child_root);
+        let mut parent_mask = ctx.pending_sync_snarked_ledger_mask(&parent_root).unwrap();
+        assert_eq!(LedgerHash::from_fp(parent_mask.merkle_root()), parent_root);
+        assert_eq!(
+            parent_mask
+                .get_at_index(ledger::AccountIndex(3))
+                .unwrap()
+                .balance,
+            ledger::scan_state::currency::Balance::from_u64(13)
+        );
     }
 
     #[test]
@@ -7207,6 +8047,178 @@ mod tests {
                 Err(RpcLightError::Internal(error)) if error.contains("does not reach")
             ));
         }
+    }
+
+    #[test]
+    fn empty_subtree_accounts_set_on_copied_database_does_not_panic() {
+        let key = CompressedPubKey::from_address(
+            "B62qnzbXmRNo9q32n4SNu2mpB8e7FYYLH8NmaX6oFCBYjjQ8SbD7uzV",
+        )
+        .unwrap();
+        let account = Account::create_with(
+            AccountId::new(key, TokenId::default()),
+            ledger::scan_state::currency::Balance::from_u64(42),
+        );
+        let mut expected = Mask::new_root(Database::create(LEDGER_DEPTH as u8));
+        expected
+            .get_or_create_account(account.id(), account.clone())
+            .unwrap();
+        let root_hash = LedgerHash::from_fp(expected.merkle_root());
+        let parent_addr = LedgerAddress::first(LEDGER_DEPTH - 6);
+        let subtree_hash = LedgerHash::from_fp(
+            expected
+                .get_inner_hash_at_addr(parent_addr.clone())
+                .unwrap(),
+        );
+
+        let mut ctx = LedgerCtx::default();
+        ctx.sync.snarked_ledger_mut(root_hash.clone()).unwrap();
+        assert_eq!(
+            ctx.accounts_set(
+                root_hash.clone(),
+                &parent_addr,
+                &subtree_hash,
+                vec![(&account).into()],
+            )
+            .unwrap(),
+            subtree_hash
+        );
+        ctx.compute_snarked_ledger_hashes(&root_hash).unwrap();
+
+        // Simulate `copy_for_sync` without a disk ledger directory (browser /
+        // retarget path): `copy_independent()` keeps the cached empty subtree
+        // hashes in its `Database` hashes matrix. Clearing an already-empty
+        // right sibling during `NumAccountsAccepted` must not panic in
+        // `HashesMatrix::set`.
+        let next_hash = LedgerHash::from_fp(Fp::from(999u64));
+        let copied = ctx
+            .pending_sync_snarked_ledger_mask(&root_hash)
+            .unwrap()
+            .copy_independent();
+        ctx.sync.snarked_ledgers.insert(next_hash.clone(), copied);
+
+        let right_sibling = LedgerAddress::root().child_right();
+        let empty_right = super::super::ledger_empty_hash_at_depth(right_sibling.length());
+        assert_eq!(
+            ctx.accounts_set(next_hash.clone(), &right_sibling, &empty_right, vec![])
+                .unwrap(),
+            empty_right
+        );
+        // Also exercise the async empty-subtree preparation path on the same
+        // already-cached subtree.
+        assert!(matches!(
+            ctx.prepare_or_apply_converted_accounts(
+                next_hash.clone(),
+                &right_sibling,
+                &empty_right,
+                vec![],
+            ),
+            ConvertedAccountsOutcome::Done(Ok(ref h)) if h == &empty_right
+        ));
+        let mut mask = ctx.pending_sync_snarked_ledger_mask(&next_hash).unwrap();
+        assert_eq!(LedgerHash::from_fp(mask.merkle_root()), root_hash);
+    }
+
+    #[test]
+    fn preconverted_diff_cache_requires_matching_block_arc() {
+        use mina_p2p_messages::binprot::BinProtRead;
+
+        const GOSSIP: &[u8] =
+            include_bytes!("../../../web-verifier/tests/fixtures/mainnet-563978.gossipbin");
+        let raw_block = v2::MinaBlockBlockStableV2::binprot_read(&mut &GOSSIP[9..]).unwrap();
+        let hash = raw_block.try_hash().unwrap();
+        let block_a = ArcBlockWithHash {
+            hash: hash.clone(),
+            block: Arc::new(raw_block.clone()),
+        };
+        let block_b = ArcBlockWithHash {
+            hash,
+            block: Arc::new(raw_block),
+        };
+        let diff = Diff::try_from(&block_a.body().staged_ledger_diff).unwrap();
+        let est = estimate_staged_ledger_diff_bytes(&block_a.body().staged_ledger_diff);
+
+        let mut cache = PreconvertedDiffCache::default();
+        let gen = cache.generation();
+        cache.insert(gen, &block_a, est, diff.clone());
+        assert!(
+            cache.take(&block_b).is_none(),
+            "cached diff from another block Arc with the same StateHash must not be reused"
+        );
+        assert_eq!(cache.total_bytes, 0);
+
+        cache.insert(gen, &block_a, est, diff);
+        assert!(cache.take(&block_a).is_some());
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn accounts_set_full_batch_succeeds_with_rayon_pool_disabled() {
+        struct RestorePool;
+        impl Drop for RestorePool {
+            fn drop(&mut self) {
+                mina_core::thread::set_rayon_pool_ready(true);
+            }
+        }
+        let _guard = RestorePool;
+        mina_core::thread::set_rayon_pool_ready(false);
+
+        let key = CompressedPubKey::from_address(
+            "B62qnzbXmRNo9q32n4SNu2mpB8e7FYYLH8NmaX6oFCBYjjQ8SbD7uzV",
+        )
+        .unwrap();
+        let accounts: Vec<Account> = (0..64u64)
+            .map(|i| {
+                Account::create_with(
+                    AccountId::new(key.clone(), TokenId::from(i + 1)),
+                    ledger::scan_state::currency::Balance::from_u64(100 + i),
+                )
+            })
+            .collect();
+        let mut expected = Mask::new_root(Database::create(LEDGER_DEPTH as u8));
+        for account in &accounts {
+            expected
+                .get_or_create_account(account.id(), account.clone())
+                .unwrap();
+        }
+        let root_hash = LedgerHash::from_fp(expected.merkle_root());
+        let parent_addr = LedgerAddress::first(LEDGER_DEPTH - 6);
+        let subtree_hash = LedgerHash::from_fp(
+            expected
+                .get_inner_hash_at_addr(parent_addr.clone())
+                .unwrap(),
+        );
+        let wire: Vec<_> = accounts.iter().map(Into::into).collect();
+
+        let mut ctx = LedgerCtx::default();
+        ctx.sync.snarked_ledger_mut(root_hash.clone()).unwrap();
+        assert_eq!(
+            ctx.accounts_set(root_hash.clone(), &parent_addr, &subtree_hash, wire)
+                .unwrap(),
+            subtree_hash
+        );
+        ctx.compute_snarked_ledger_hashes(&root_hash).unwrap();
+        let mut mask = ctx.pending_sync_snarked_ledger_mask(&root_hash).unwrap();
+        assert_eq!(LedgerHash::from_fp(mask.merkle_root()), root_hash);
+    }
+
+    #[test]
+    fn zero_account_responder_matches_empty_adoption_hashes() {
+        let mut empty_mask = Mask::new_root(Database::create(LEDGER_DEPTH as u8));
+        let empty_root = LedgerHash::from_fp(empty_mask.merkle_root());
+        let mut ctx = LedgerCtx::default();
+        ctx.snarked_ledgers.insert(empty_root.clone(), empty_mask);
+
+        let (count, contents_hash) = ctx.get_num_accounts(empty_root.clone()).unwrap();
+        assert_eq!(count, 0);
+        let first_addr = LedgerAddress::first(
+            LEDGER_DEPTH.saturating_sub(super::super::tree_height_for_num_accounts(count)),
+        );
+        assert_eq!(
+            contents_hash,
+            super::super::ledger_empty_hash_at_depth(first_addr.length())
+        );
+        assert_eq!(empty_root, super::super::ledger_empty_hash_at_depth(0));
     }
 }
 
