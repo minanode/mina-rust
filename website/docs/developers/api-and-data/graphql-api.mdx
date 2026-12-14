@@ -263,6 +263,13 @@ title="website/docs/developers/scripts/graphql-api/queries/curl/block.sh"
 </TabItem>
 </Tabs>
 
+A `Block` also has two protocol versions from its header, each with
+`transaction`, `network` and `patch`:
+
+- `currentProtocolVersion` is the version that the block was produced under.
+- `proposedProtocolVersion` is the version that its producer proposes, or
+  `null`. The state hash and the proof don't cover it.
+
 ##### `genesisBlock`
 
 Get the genesis block.

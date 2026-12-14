@@ -39,12 +39,20 @@ blocks, ledgers and proofs is the same. See
   connection. It connects sooner, fetches the staged ledger and blocks while the
   ledgers sync, and checks the last blocks' proofs early
   ([#77](https://github.com/minanode/mina-rust/pull/77))
-- **Node**: a new node syncs mainnet from the network in about a quarter of the
-  time on a fast connection. It asks each OCaml peer for up to 16 ledger parts
+- **Node**: a new node syncs mainnet from the network in a quarter of the time or
+  less on a fast connection. It asks each OCaml peer for up to 16 ledger parts
   at once, fetches the staged ledger and the next blocks early, and hashes
   ledgers faster. The checks on blocks, ledgers and proofs are the same
   ([#76](https://github.com/minanode/mina-rust/pull/76),
   [#79](https://github.com/minanode/mina-rust/pull/79))
+- **Node**: checks on block and SNARK proofs use every CPU. They left one free
+  before. A node that catches up on several blocks checks the last blocks'
+  proofs early ([#76](https://github.com/minanode/mina-rust/pull/76),
+  [#77](https://github.com/minanode/mina-rust/pull/77))
+- **P2P**: for two minutes after its first peer lookup, a node short of peers
+  repeats the lookup every 5 s, whatever `KADEMLIA_BOOTSTRAP_TIMEOUT` and
+  `KADEMLIA_INITIAL_BOOTSTRAP_TIMEOUT` say. It may dial 8 peers at a time
+  ([#76](https://github.com/minanode/mina-rust/pull/76))
 - **P2P**: the node sends `mina-rust/<version>` as its libp2p identify agent
   version, in place of `mina`, so a peer can tell which client and release it
   talks to ([#73](https://github.com/minanode/mina-rust/pull/73))
@@ -59,6 +67,9 @@ blocks, ledgers and proofs is the same. See
   node's memory grew while its threads ran, probably because of a race in
   Chrome. The node now reserves 1 GiB before it starts them
   ([#78](https://github.com/minanode/mina-rust/pull/78))
+- **API**: `/stats/sync/progress` gives the stage `Idle`, and each ledger as
+  `waiting`, until a node's first sync starts. It gave `Synced` and `done`
+  ([#77](https://github.com/minanode/mina-rust/pull/77))
 
 ## [0.23.1] - 2026-12-01
 
