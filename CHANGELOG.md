@@ -9,10 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.24.0] - 2026-12-15
 
-0.24.0 syncs a new node faster, native and in the browser. The web node reserves
-its memory at the start, to avoid a crash during a sync. The faster sync makes
-the same checks on ledgers and proofs as before. See
-[the release notes](docs/release/0.24.0.md).
+0.24.0 syncs a new node faster, native and in the browser. The web node asks for
+1 GiB of memory at the start, to make a crash during a sync less likely. The
+faster sync makes the same checks on ledgers and proofs as before. See [the
+release notes](docs/release/0.24.0.md).
 
 ### Added
 
@@ -66,7 +66,7 @@ the same checks on ledgers and proofs as before. See
 
 - **Web node**: a sync could stop with "memory access out of bounds" when the
   node's memory grew while its threads ran, probably because of a race in
-  Chrome. The node now reserves 1 GiB before it starts them
+  Chrome. The node now asks for 1 GiB before it starts them
   ([#78](https://github.com/minanode/mina-rust/pull/78))
 - **API**: `/stats/sync/progress` gives the stage `Idle`, and each ledger as
   `waiting`, until a node's first sync starts. It gave `Synced` and `done`
