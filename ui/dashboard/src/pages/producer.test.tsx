@@ -90,6 +90,29 @@ test("each won slot's outcome, the totals, and why no expected wins", async () =
   expect(screen.queryByText("SNARK worker")).toBeNull();
 });
 
+test("producer depths use the attempts' own chain bounds without a status root", async () => {
+  renderPage({
+    producer: { ...recorded, root_height: 579098, best_tip_height: 579110 },
+  });
+  expect(
+    await screen.findByText("19 blocks on top when last seen"),
+  ).toBeTruthy();
+  expect(screen.getByText("12 of 15 blocks on top")).toBeTruthy();
+});
+
+test("restored counts are historical while the tip is still genesis", async () => {
+  renderPage({
+    producer: { ...recorded, root_height: 1, best_tip_height: 1 },
+    uptime: 60,
+  });
+  expect(
+    await screen.findByText("19 blocks on top when last seen"),
+  ).toBeTruthy();
+  expect(
+    screen.getByText("12 of 15 blocks on top when last seen"),
+  ).toBeTruthy();
+});
+
 test("after a restart, the last run's scheduled slot is labelled as such", async () => {
   // Restarted a minute ago: slot 62780 was scheduled by the run before.
   renderPage({ uptime: 60 });

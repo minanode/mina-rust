@@ -132,6 +132,9 @@ export interface ReportContext {
   /** When the node's latest run began (now less its uptime); null if not
    * known. */
   startedMs: number | null;
+  /** Bounds of the applied chain when the attempts were read. */
+  rootHeight?: number | null;
+  bestTipHeight?: number | null;
   slotMs?: number;
   /** The won slots this run has found ahead (`futureWonSlots`). */
   aheadSlots?: ReadonlySet<number>;
@@ -321,7 +324,18 @@ export function attemptReport(a: Attempt, ctx: ReportContext): AttemptReport {
           : a.confirmations >= CONFIRMATIONS
             ? `${a.confirmations} blocks on top`
             : `${a.confirmations} of ${CONFIRMATIONS} blocks on top`;
-      // The row says how many blocks are on top.
+      // During bootstrap the tip can still be genesis. A restored count
+      // is only current if the applied chain covers the block and its depth.
+      if (
+        note &&
+        (ctx.rootHeight == null ||
+          ctx.bestTipHeight == null ||
+          a.block?.height == null ||
+          a.block.height < ctx.rootHeight ||
+          ctx.bestTipHeight - a.block.height !== a.confirmations)
+      ) {
+        note += " when last seen";
+      }
       reason =
         a.confirmations === null
           ? "In the best chain."
@@ -463,6 +477,8 @@ export function attemptReports(
 ): AttemptReport[] {
   const ctx: ReportContext = {
     nowMs,
+    rootHeight: stats.rootHeight,
+    bestTipHeight: stats.bestTipHeight,
     startedMs: startedAt(stats, uptimeSecs),
     slotMs: slotDurationMs(stats),
     aheadSlots: new Set(

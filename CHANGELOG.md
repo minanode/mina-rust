@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Block producer**: the node now saves the verified confirmation count at
+  depth `k`, even when it catches up several blocks at once. The dashboard
+  adds “when last seen” to counts it can no longer verify
+  ([#75](https://github.com/minanode/mina-rust/pull/75))
+
 ## [0.24.0] - 2026-12-15
 
 0.24.0 syncs a new node faster, native and in the browser. The web node asks for

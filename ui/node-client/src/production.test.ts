@@ -48,13 +48,51 @@ test("each recorded attempt has its outcome in words", () => {
   // Confirmed from 15 blocks on top, as included SNARK work is.
   expect(bySlot(62736).label).toBe("Confirmed");
   expect(bySlot(62736).reason).toBe("In the best chain when last seen.");
-  expect(bySlot(62736).note).toBe("19 blocks on top");
+  expect(bySlot(62736).note).toBe("19 blocks on top when last seen");
   expect(bySlot(62750).label).toBe("Pending");
-  expect(bySlot(62750).note).toBe("12 of 15 blocks on top");
+  expect(bySlot(62750).note).toBe("12 of 15 blocks on top when last seen");
   expect(bySlot(62773).label).toBe("Lost the tie");
   expect(bySlot(62773).reason).toBe("Another block won. Ours was never sent.");
   expect(bySlot(62773).note).toBe("Another block won");
   expect(bySlot(62777).reason).toMatch(/#579109/);
+});
+
+test("the applied chain must cover the block and its recorded depth", () => {
+  const attempts = attemptReports(
+    { ...stats, rootHeight: 579098, bestTipHeight: 579110 },
+    1,
+  );
+  const at = (height: number) =>
+    attempts.find(r => r.attempt.block?.height === height)!;
+  expect(at(579091).previousRun).toBe(true);
+  expect(at(579091).note).toBe("19 blocks on top when last seen");
+  expect(at(579098).note).toBe("12 of 15 blocks on top");
+  expect(at(579102).note).toBe("8 of 15 blocks on top");
+
+  const block = at(579091).attempt;
+  const ctx = {
+    nowMs: stats.currentTimeMs!,
+    startedMs: null,
+    rootHeight: 579092,
+    bestTipHeight: 579381,
+  };
+  expect(attemptReport({ ...block, confirmations: 290 }, ctx).note).toBe(
+    "290 blocks on top when last seen",
+  );
+  expect(attemptReport({ ...block, confirmations: 1 }, ctx)).toMatchObject({
+    label: "Pending",
+    note: "1 of 15 blocks on top when last seen",
+  });
+  for (const bounds of [
+    { rootHeight: 1, bestTipHeight: 1 },
+    { rootHeight: null, bestTipHeight: 579110 },
+    { rootHeight: 579091, bestTipHeight: null },
+    { rootHeight: 579091, bestTipHeight: 579105 },
+  ]) {
+    expect(attemptReport(block, { ...ctx, ...bounds }).note).toBe(
+      "19 blocks on top when last seen",
+    );
+  }
 });
 
 test("a canonical block's stages, against its slot", () => {

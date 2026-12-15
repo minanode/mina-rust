@@ -351,8 +351,7 @@ pub fn transition_frontier_effects<S: crate::Service>(
                     log,
                 );
             }
-            // The block production history, if an attempt's status changed
-            // (F-producer).
+            // Save producer history on status changes and at depth k.
             crate::block_producer_effectful::BlockProducerService::save_block_production(
                 &mut store.service,
             );
@@ -1427,6 +1426,7 @@ fn synced_effects<S: crate::Service>(
 ) {
     let TransitionFrontierState {
         best_chain,
+        root_history,
         chain_diff,
         ..
     } = &store.state.get().transition_frontier;
@@ -1435,7 +1435,7 @@ fn synced_effects<S: crate::Service>(
         return;
     };
     if let Some(stats) = store.service.stats() {
-        stats.new_best_chain(meta.time(), best_chain);
+        stats.new_best_chain(meta.time(), best_chain, root_history.newest(None));
     }
 
     let chain_diff = chain_diff.clone();

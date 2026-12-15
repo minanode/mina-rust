@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ledger::AccountIndex;
-use mina_core::block::AppliedBlock;
+use mina_core::block::{AppliedBlock, ArcBlockWithHash};
 use mina_p2p_messages::v2;
 use serde::{Deserialize, Serialize};
 
@@ -23,8 +23,8 @@ pub struct BlockProducerStats {
     pub vrf_evaluator: BTreeMap<u32, VrfEvaluatorStats>,
     pub blocks_produced: u64,
     pub blocks_failed: u64,
-    /// Changes whenever an attempt's status does (not its confirmations), or
-    /// an epoch's evaluation starts: the history is saved then.
+    /// Save on status changes, when a canonical block reaches depth k,
+    /// and when an epoch's evaluation starts.
     #[serde(default)]
     revision: u64,
     /// Only schedules from a previous run may expire without a producer action.
@@ -281,17 +281,28 @@ impl BlockProducerStats {
         missed > 0
     }
 
-    pub fn new_best_chain(&mut self, time: redux::Timestamp, chain: &[AppliedBlock]) {
+    /// Retired roots precede the applied chain in height order. A disconnected
+    /// bootstrap has none, so it cannot confirm blocks it never checked.
+    pub fn new_best_chain(
+        &mut self,
+        time: redux::Timestamp,
+        chain: &[AppliedBlock],
+        retired: &[ArcBlockWithHash],
+    ) {
         let (best_tip, chain) = chain.split_last().unwrap();
         let root_block = chain.first().unwrap_or(best_tip);
+        let k = best_tip.constants().k.as_u32();
+        let oldest = retired
+            .first()
+            .unwrap_or_else(|| root_block.block_with_hash());
 
         self.committed(time, best_tip.hash());
 
-        let mut status_changed = false;
+        let mut history_changed = false;
         self.attempts
             .iter_mut()
             .rev()
-            .take_while(|v| v.won_slot.global_slot >= root_block.global_slot())
+            .take_while(|v| v.won_slot.global_slot >= oldest.global_slot())
             .filter(|attempt| {
                 matches!(
                     attempt.status,
@@ -304,24 +315,35 @@ impl BlockProducerStats {
                 let Some(block) = attempt.block.as_ref() else {
                     return;
                 };
-                let Some(i) = block.height.checked_sub(root_block.height()) else {
+                let Some(i) = block.height.checked_sub(oldest.height()) else {
                     return;
                 };
-
-                match chain.get(i as usize) {
+                let i = i as usize;
+                // A catch-up can retire this block without ever making it
+                // the root of a full window. Check its hash in either slice.
+                let observed = if i < retired.len() {
+                    retired.get(i)
+                } else {
+                    chain
+                        .get(i - retired.len())
+                        .map(AppliedBlock::block_with_hash)
+                };
+                match observed {
                     Some(b) if b.hash() == &block.hash => {
-                        if !matches!(attempt.status, BlockProductionStatus::Canonical { .. }) {
-                            status_changed = true;
-                        }
+                        let depth = best_tip.height().saturating_sub(block.height).min(k);
+                        history_changed |= match attempt.status {
+                            BlockProductionStatus::Canonical {
+                                last_observed_confirmations,
+                            } => depth == k && last_observed_confirmations != k,
+                            _ => true,
+                        };
                         attempt.status = BlockProductionStatus::Canonical {
-                            last_observed_confirmations: best_tip
-                                .height()
-                                .saturating_sub(block.height),
+                            last_observed_confirmations: depth,
                         };
                     }
                     Some(b) => {
                         if !matches!(attempt.status, BlockProductionStatus::Orphaned { .. }) {
-                            status_changed = true;
+                            history_changed = true;
                         }
                         attempt.status = BlockProductionStatus::Orphaned {
                             orphaned_by: b.hash().clone(),
@@ -330,7 +352,7 @@ impl BlockProducerStats {
                     None => {}
                 }
             });
-        if status_changed {
+        if history_changed {
             self.changed();
         }
     }

@@ -376,6 +376,8 @@ pub fn rpc_effects<S: Service>(store: &mut Store<S>, action: ActionWithMeta<RpcE
 
                 Some(RpcBlockProducerStats {
                     current_time: meta.time(),
+                    root_height: state.transition_frontier.root().map(|b| b.height()),
+                    best_tip_height: Some(best_tip.height()),
                     current_global_slot: cur_global_slot,
                     current_epoch,
                     current_epoch_vrf_stats,

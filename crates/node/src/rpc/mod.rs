@@ -1092,6 +1092,11 @@ pub struct RpcNodeStatusSnarkPool {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RpcBlockProducerStats {
     pub current_time: redux::Timestamp,
+    /// Applied frontier bounds at the time the attempts were read.
+    #[serde(default)]
+    pub root_height: Option<u32>,
+    #[serde(default)]
+    pub best_tip_height: Option<u32>,
     pub current_global_slot: Option<u32>,
     pub current_epoch: Option<u32>,
     pub epoch_start: Option<u32>,
