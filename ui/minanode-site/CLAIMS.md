@@ -47,7 +47,7 @@ the subject of the private measurement; they do not link to unavailable files.
 - Sources: `coordinator: DOCS-V launch copy, 2026-10-24`,
   `coordinator: SITE-BETA, 2026-10-26`
 - Figures: `0.24.1`
-- Caveat kept: the release was published on 21 November 2026 (C69). The beta
+- Caveat kept: the release was published on 15 December 2026 (C69). The beta
   sentence is the site's one beta warning and appears on the Docs overview only.
   One beta label covers mainnet and devnet: until 21 November 2026 the badge
   read "0.23.0 beta for devnet" and the beta sentence added "Run it on devnet
@@ -358,7 +358,7 @@ condition or caveat changed.
   or ARM64"; "Linux, x86-64 or ARM64"; "glibc 2.31 or newer".
 - Sources: `coordinator: private pre-release evidence; Platforms`
 - Figures: `x86-64`, `ARM64`, `glibc floor of 2.31`
-- Caveat kept: Linux only; the archives are in the 0.23.0 release (C69). "For
+- Caveat kept: Linux only; the archives are in the 0.24.1 release (C69). "For
   mainnet and devnet" rests on C13 (syncs both), C17 (mainnet blocks) and C18
   (mainnet work bought); the lead said "for the public devnet" until 21
   November 2026.
@@ -481,7 +481,7 @@ condition or caveat changed.
   `coordinator: DOCS-V public release URLs, 2026-10-24`
 - Figures: `mina-0.24.1-linux-x86_64.tar.gz`, `mina-0.24.1-linux-arm64.tar.gz`,
   `SHA256SUMS`
-- Caveat kept: the v0.23.0 release, published on 21 November 2026, lists both
+- Caveat kept: the v0.24.1 release, published on 15 December 2026, lists both
   archives, the web archive, SHA256SUMS and SHA256SUMS.sig at the URLs in
   content/release.ts. The site makes no network request to these URLs until
   clicked.
