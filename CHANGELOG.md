@@ -7,12 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-15
+
+0.24.1 fixes the count of blocks on top that a block producer shows for its own
+blocks after a restart. See [the release notes](docs/release/0.24.1.md).
+
 ### Fixed
 
 - **Block producer**: the node now saves the verified confirmation count at
   depth `k`, even when it catches up several blocks at once. The dashboard
   adds “when last seen” to counts it can no longer verify
   ([#75](https://github.com/minanode/mina-rust/pull/75))
+- **Development Tools**: the `verifier_index_cache` example waits for the
+  verifier index files, which the node writes in the background since 0.24.0
+  ([#82](https://github.com/minanode/mina-rust/pull/82))
 
 ## [0.24.0] - 2026-12-15
 
