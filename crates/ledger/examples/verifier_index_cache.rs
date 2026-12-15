@@ -10,7 +10,10 @@
 //! `<output dir>/.mina/circuit-blobs/<circuits directory>/`. Set
 //! `RAYON_NUM_THREADS=1` to time the single-threaded case.
 
-use std::time::Instant;
+use std::{
+    io::ErrorKind,
+    time::{Duration, Instant},
+};
 
 use kimchi::mina_curves::pasta::{Pallas, Vesta};
 use mina_curves::pasta::Fq;
@@ -24,6 +27,19 @@ use sha2::{Digest, Sha256};
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
+}
+
+fn read_when_written(path: &str) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => return bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Err(err) => panic!("reading {path}: {err}"),
+        }
+    }
 }
 
 fn main() {
@@ -72,10 +88,12 @@ fn main() {
     let tx = TransactionVerifier::make();
     println!("TransactionVerifier::make         {:8.1} ms", ms(t));
 
-    // Load the files just written, as the web node does on a hit.
+    // Load the files just written, as the web node does on a hit. `make`
+    // writes them on a background thread and renames each into place, so
+    // wait until it appears.
     for name in ["block_verifier_index", "transaction_verifier_index"] {
         let path = format!("{out}/.mina/circuit-blobs/{dir}/{name}.postcard");
-        let bytes = std::fs::read(&path).unwrap();
+        let bytes = read_when_written(&path);
         let t = Instant::now();
         let mut hasher = Sha256::new();
         hasher.update(&bytes[64..]);
