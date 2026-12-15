@@ -3,6 +3,24 @@ pub use std::thread::*;
 #[cfg(target_arch = "wasm32")]
 pub use wasm_thread::*;
 
+static RAYON_POOL_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(!cfg!(target_arch = "wasm32"));
+
+/// Records whether the global Rayon worker pool is ready. Detached
+/// `rayon::spawn` jobs and cross-thread `.par_iter()` calls have no execution
+/// guarantee on `wasm32` when the worker pool could not be built, so callers
+/// check [`is_rayon_pool_ready`] before using Rayon.
+pub fn set_rayon_pool_ready(ready: bool) {
+    RAYON_POOL_READY.store(ready, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether Rayon tasks and parallel iterators are backed by a live Rayon
+/// worker pool. Defaults to `true` on native targets and `false` on `wasm32`
+/// until the web node finishes building its worker pool.
+pub fn is_rayon_pool_ready() -> bool {
+    RAYON_POOL_READY.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Where a rayon pool that its process builds after start is: the web node
 /// builds its global pool on its own, without anyone waiting for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

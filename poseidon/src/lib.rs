@@ -57,30 +57,36 @@ impl SpongeConstants for PlonkSpongeConstantsLegacy {
 }
 
 #[inline(always)]
-fn apply_mds_matrix<F: Field>(params: &SpongeParams<F>, state: &[F]) -> [F; 3] {
-    let mut new_state = [F::zero(); 3];
-
-    for (i, sub_params) in params.mds.iter().enumerate() {
-        for (state, param) in state.iter().zip(sub_params) {
-            new_state[i].add_assign(*param * state);
-        }
-    }
-
-    new_state
+fn full_round_with_rc<F: Field, SC: SpongeConstants>(
+    mds: &[[F; 3]; 3],
+    rc: &[F; 3],
+    state: &mut [F; 3],
+) {
+    let s0 = sbox::<F, SC>(state[0]);
+    let s1 = sbox::<F, SC>(state[1]);
+    let s2 = sbox::<F, SC>(state[2]);
+    let mut n0 = mds[0][0] * s0;
+    n0 += mds[0][1] * s1;
+    n0 += mds[0][2] * s2;
+    n0 += rc[0];
+    let mut n1 = mds[1][0] * s0;
+    n1 += mds[1][1] * s1;
+    n1 += mds[1][2] * s2;
+    n1 += rc[1];
+    let mut n2 = mds[2][0] * s0;
+    n2 += mds[2][1] * s1;
+    n2 += mds[2][2] * s2;
+    n2 += rc[2];
+    *state = [n0, n1, n2];
 }
 
+#[inline(always)]
 pub fn full_round<F: Field, SC: SpongeConstants>(
     params: &SpongeParams<F>,
     state: &mut [F; 3],
     r: usize,
 ) {
-    for state_i in state.iter_mut() {
-        *state_i = sbox::<F, SC>(*state_i);
-    }
-    *state = apply_mds_matrix::<F>(params, state);
-    for (i, x) in params.round_constants[r].iter().enumerate() {
-        state[i].add_assign(x);
-    }
+    full_round_with_rc::<F, SC>(&params.mds, &params.round_constants[r], state);
 }
 
 pub fn poseidon_block_cipher<F: Field, SC: SpongeConstants>(
@@ -94,28 +100,37 @@ pub fn poseidon_block_cipher<F: Field, SC: SpongeConstants>(
         return;
     }
 
+    let mds = &params.mds;
     if SC::PERM_INITIAL_ARK {
-        for (i, x) in params.round_constants[0].iter().enumerate() {
-            state[i].add_assign(x);
-        }
-        for r in 0..SC::PERM_ROUNDS_FULL {
-            full_round::<F, SC>(params, state, r + 1);
+        let rc0 = &params.round_constants[0];
+        state[0].add_assign(rc0[0]);
+        state[1].add_assign(rc0[1]);
+        state[2].add_assign(rc0[2]);
+        for rc in &params.round_constants[1..=SC::PERM_ROUNDS_FULL] {
+            full_round_with_rc::<F, SC>(mds, rc, state);
         }
     } else {
-        for r in 0..SC::PERM_ROUNDS_FULL {
-            full_round::<F, SC>(params, state, r);
+        for rc in &params.round_constants[..SC::PERM_ROUNDS_FULL] {
+            full_round_with_rc::<F, SC>(mds, rc, state);
         }
     }
 }
 
+#[inline(always)]
 pub fn sbox<F: Field, SC: SpongeConstants>(mut x: F) -> F {
     // Faster than calling x.pow(SC::PERM_SBOX)
 
     if SC::PERM_SBOX == 7 {
         let mut res = x.square();
         res *= x;
-        let res = res.square();
-        res * x
+        res.square_in_place();
+        res *= x;
+        res
+    } else if SC::PERM_SBOX == 5 {
+        let mut res = x.square();
+        res.square_in_place();
+        res *= x;
+        res
     } else {
         let a = x;
         for _ in 0..SC::PERM_SBOX - 1 {

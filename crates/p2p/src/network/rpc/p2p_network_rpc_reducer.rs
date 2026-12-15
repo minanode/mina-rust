@@ -25,7 +25,7 @@ use crate::{
     P2pNetworkStreamResetReason, P2pNetworkYamuxAction, PeerId, YamuxFlags,
 };
 
-use self::p2p_network_rpc_state::{P2pNetworkRpcError, PendingIncomingQuery};
+use self::p2p_network_rpc_state::{P2pNetworkRpcError, PendingIncomingQuery, HANDSHAKE_ID};
 
 use super::*;
 
@@ -218,7 +218,7 @@ impl P2pNetworkRpcState {
                     }
                     None => {}
                 }
-                if let Some((query, len)) = &taken.deferred {
+                for (query, len) in &taken.deferred {
                     mina_core::info!(meta.time();
                         kind = "P2pNetworkRpcAnswerDeferred",
                         summary = format!(
@@ -232,7 +232,7 @@ impl P2pNetworkRpcState {
                 let incoming = rpc_state.incoming.front().cloned();
                 let dispatcher = state_context.into_dispatcher();
 
-                if let Some((query, _)) = taken.deferred {
+                for (query, _) in taken.deferred {
                     // As for an answer that failed: the block is asked again,
                     // of another peer first.
                     dispatcher.push(P2pChannelsRpcAction::ResponseReceived {
@@ -260,16 +260,16 @@ impl P2pNetworkRpcState {
             } => {
                 rpc_state.last_received = Some(meta.time());
                 if let RpcMessage::Response { header, .. } = &message {
-                    if let Some(QueryHeader { id, tag, version }) = &rpc_state.pending {
-                        *rpc_state
-                            .total_stats
-                            .entry((tag.clone(), *version))
-                            .or_default() += 1;
-                        if id != &header.id {
-                            error!(meta.time(); "receiving response with wrong id: {}", header.id);
-                        }
+                    if let Some(QueryHeader { tag, version, .. }) =
+                        rpc_state.pending_outgoing_get(header.id).cloned()
+                    {
+                        *rpc_state.total_stats.entry((tag, version)).or_default() += 1;
                     } else {
-                        error!(meta.time(); "receiving response without query");
+                        error!(
+                            meta.time();
+                            "receiving response without matching pending query: {}",
+                            header.id
+                        );
                     }
                 } else if let RpcMessage::Query { header, bytes } = &message {
                     if rate_rejected || memory_rejected || channel_rejected {
@@ -397,39 +397,55 @@ impl P2pNetworkRpcState {
                     RpcMessage::Response {
                         header: ResponseHeader { id },
                         bytes,
-                    } => match state.pending.as_ref() {
-                        Some(query_header) if &query_header.id == id => {
+                    } => match state.pending_outgoing_get(*id) {
+                        Some(query_header) => {
                             let query_header = query_header.clone();
-                            // unset pending
-                            dispatcher
-                                .push(P2pNetworkRpcAction::PrunePending { peer_id, stream_id });
+                            // unset pending for this query id
+                            dispatcher.push(P2pNetworkRpcAction::PrunePending {
+                                peer_id,
+                                stream_id,
+                                id: Some(*id),
+                            });
 
-                            match dispatch_rpc_response(peer_id, &query_header, bytes, dispatcher) {
-                                Ok(None) => {}
-                                Ok(Some(_error)) => {
-                                    dispatcher.push(P2pNetworkRpcAction::Refusal {
-                                        peer_id,
-                                        stream_id,
-                                        serving: false,
-                                        block: query_header.tag.as_ref()
-                                            == rpc::GetTransitionChainV2::NAME,
-                                    });
-                                }
-                                Err(e) => {
-                                    dispatcher.push(P2pDisconnectionAction::Init {
-                                        peer_id,
-                                        reason: P2pDisconnectionReason::P2pChannelReceiveFailed(
-                                            e.to_string(),
-                                        ),
-                                    });
+                            let (tag_limit, tag_kind) =
+                                limit_for_tag(query_header.tag.as_ref(), limits);
+                            if let Err(e) = check_limit(bytes.len(), tag_limit, tag_kind) {
+                                dispatcher.push(P2pDisconnectionAction::Init {
+                                    peer_id,
+                                    reason: P2pDisconnectionReason::P2pChannelReceiveFailed(
+                                        e.to_string(),
+                                    ),
+                                });
+                            } else {
+                                match dispatch_rpc_response(
+                                    peer_id,
+                                    &query_header,
+                                    bytes,
+                                    dispatcher,
+                                ) {
+                                    Ok(None) => {}
+                                    Ok(Some(_error)) => {
+                                        dispatcher.push(P2pNetworkRpcAction::Refusal {
+                                            peer_id,
+                                            stream_id,
+                                            serving: false,
+                                            block: query_header.tag.as_ref()
+                                                == rpc::GetTransitionChainV2::NAME,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        dispatcher.push(P2pDisconnectionAction::Init {
+                                            peer_id,
+                                            reason: P2pDisconnectionReason::P2pChannelReceiveFailed(
+                                                e.to_string(),
+                                            ),
+                                        });
+                                    }
                                 }
                             }
                         }
-                        Some(header) => {
-                            error!(meta.time(); "received response with it {} while expecting {id}", header.id);
-                        }
                         None => {
-                            error!(meta.time(); "received response while no query is sent");
+                            error!(meta.time(); "received response for unknown query id {id}");
                         }
                     },
                 }
@@ -444,8 +460,15 @@ impl P2pNetworkRpcState {
                 }
                 Ok(())
             }
-            P2pNetworkRpcAction::PrunePending { .. } => {
-                rpc_state.pending = None;
+            P2pNetworkRpcAction::PrunePending { id, .. } => {
+                if let Some(id) = id {
+                    rpc_state.pending_outgoing.remove(&id);
+                    if rpc_state.pending.as_ref().is_some_and(|q| q.id == id) {
+                        rpc_state.pending = None;
+                    }
+                } else {
+                    rpc_state.pending = None;
+                }
                 Ok(())
             }
             P2pNetworkRpcAction::Timeout {
@@ -497,9 +520,12 @@ impl P2pNetworkRpcState {
                 data,
                 peer_id,
             } => {
-                rpc_state.abandon_budgeted_answer();
+                if rpc_state.pending_outgoing.is_empty() {
+                    rpc_state.abandon_budgeted_answer();
+                }
                 rpc_state.last_id = query.id;
-                rpc_state.pending = Some(query.clone());
+                rpc_state.pending_outgoing.insert(query.id, query.clone());
+                rpc_state.pending = (rpc_state.pending_outgoing.len() == 1).then(|| query.clone());
 
                 let addr = rpc_state.addr;
                 let stream_id = rpc_state.stream_id;
@@ -558,7 +584,11 @@ impl P2pNetworkRpcState {
                 if let Some(query) = correlated {
                     response.id = query.header.id;
                 } else {
-                    dispatcher.push(P2pNetworkRpcAction::PrunePending { peer_id, stream_id });
+                    dispatcher.push(P2pNetworkRpcAction::PrunePending {
+                        peer_id,
+                        stream_id,
+                        id: None,
+                    });
                 }
                 dispatcher.push(P2pNetworkRpcAction::OutgoingData {
                     addr,
@@ -654,10 +684,11 @@ impl P2pNetworkRpcState {
         }
     }
 
-    /// Whether the pending query is ours and its answer carries blocks.
+    /// Whether a pending query is ours and its answer carries blocks.
+    #[cfg(test)]
     fn awaits_block_answer(&self) -> bool {
         !self.is_incoming
-            && self.pending.as_ref().is_some_and(|query| {
+            && self.pending_outgoing_iter().any(|query| {
                 let tag: &[u8] = query.tag.as_ref();
                 tag == rpc::GetTransitionChainV2::NAME || tag == rpc::GetBestTipV2::NAME
             })
@@ -693,6 +724,9 @@ impl P2pNetworkRpcState {
         budgeted_elsewhere: usize,
     ) -> TakenIncoming {
         const PREFIX: usize = 8;
+        // `MessageHeader::Response(ResponseHeader { id: u64 })` is 1 enum tag
+        // byte plus at most 9 binprot integer bytes.
+        const MAX_RESPONSE_HEADER_BYTES: usize = 10;
         let mut taken = TakenIncoming::default();
         loop {
             if self.skip_remaining > 0 {
@@ -722,16 +756,49 @@ impl P2pNetworkRpcState {
                         taken.error = Some(err);
                         break;
                     }
-                    if self.awaits_block_answer() && len > P2pLimits::RPC_BLOCK_ANSWER_UNBUDGETED {
-                        if budgeted_elsewhere.saturating_add(len)
-                            > P2pLimits::RPC_LARGE_BLOCK_ANSWERS_BUDGET
-                        {
-                            self.buffer = Vec::new();
-                            self.skip_remaining = len;
-                            taken.deferred = self.pending.take().map(|query| (query, len));
-                            continue;
+                    if !self.is_incoming {
+                        let total = len.saturating_add(PREFIX);
+                        let header_target =
+                            PREFIX.saturating_add(len.min(MAX_RESPONSE_HEADER_BYTES));
+                        if self.buffer.len() < header_target {
+                            let n = (header_target - self.buffer.len()).min(data.len());
+                            extend_within(&mut self.buffer, &data[..n], total);
+                            data = &data[n..];
+                            if self.buffer.len() < header_target {
+                                break;
+                            }
                         }
-                        self.incoming_budgeted = len;
+                        let matched_query = match self.check_outgoing_response_header(
+                            &self.buffer[PREFIX..],
+                            len,
+                            limits,
+                        ) {
+                            Ok(query) => query,
+                            Err(err) => {
+                                self.error = Some(err.clone());
+                                taken.error = Some(err);
+                                break;
+                            }
+                        };
+                        if let Some(query) = matched_query {
+                            let tag: &[u8] = query.tag.as_ref();
+                            let is_block_answer = tag == rpc::GetTransitionChainV2::NAME
+                                || tag == rpc::GetBestTipV2::NAME;
+                            if is_block_answer && len > P2pLimits::RPC_BLOCK_ANSWER_UNBUDGETED {
+                                if budgeted_elsewhere.saturating_add(len)
+                                    > P2pLimits::RPC_LARGE_BLOCK_ANSWERS_BUDGET
+                                {
+                                    let already_buffered = self.buffer.len().saturating_sub(PREFIX);
+                                    self.buffer = Vec::new();
+                                    self.skip_remaining = len.saturating_sub(already_buffered);
+                                    if let Some(removed) = self.pending_outgoing_remove(query.id) {
+                                        taken.deferred.push((removed, len));
+                                    }
+                                    continue;
+                                }
+                                self.incoming_budgeted = len;
+                            }
+                        }
                     }
                     self.incoming_len = Some(len);
                     len
@@ -776,45 +843,98 @@ impl P2pNetworkRpcState {
         taken
     }
 
+    fn check_outgoing_response_header(
+        &self,
+        header_bytes: &[u8],
+        len: usize,
+        limits: &P2pLimits,
+    ) -> Result<Option<QueryHeader>, P2pNetworkRpcError> {
+        match header_bytes.first() {
+            Some(0) => {
+                // MessageHeader::Heartbeat
+                check_limit(len, limits.rpc_service_message(), b"<service_messages>")?;
+                Ok(None)
+            }
+            Some(2) => {
+                // MessageHeader::Response(ResponseHeader { id })
+                let mut slice = &header_bytes[1..];
+                let ResponseHeader { id } = ResponseHeader::binprot_read(&mut slice)
+                    .map_err(|err| P2pNetworkRpcError::Binprot(err.to_string()))?;
+                if id == HANDSHAKE_ID {
+                    check_limit(len, limits.rpc_service_message(), b"<service_messages>")?;
+                    return Ok(None);
+                }
+                if let Some(query) = self.pending_outgoing_get(id) {
+                    let (limit, kind) = limit_for_tag(query.tag.as_ref(), limits);
+                    check_limit(len, limit, kind)?;
+                    Ok(Some(query.clone()))
+                } else {
+                    check_limit(len, limits.rpc_service_message(), b"<service_messages>")?;
+                    Ok(None)
+                }
+            }
+            _ => {
+                check_limit(len, limits.rpc_service_message(), b"<service_messages>")?;
+                Ok(None)
+            }
+        }
+    }
+
     fn check_rpc_limit(&self, len: usize, limits: &P2pLimits) -> Result<(), P2pNetworkRpcError> {
         let (limit, kind): (_, &[u8]) = if self.is_incoming {
             // only requests are allowed
             (limits.rpc_query(), b"<query>")
-        } else if let Some(QueryHeader { tag, .. }) = self.pending.as_ref() {
-            use mina_p2p_messages::rpc::*;
-            match tag.as_ref() {
-                GetCompletedSnarksV1::NAME => (
-                    Limit::Some(rpc::MAX_COMPLETED_SNARKS_BYTES),
-                    GetCompletedSnarksV1::NAME,
-                ),
-                GetBestTipV2::NAME => (limits.rpc_get_best_tip(), GetBestTipV2::NAME),
-                AnswerSyncLedgerQueryV2::NAME => (
-                    limits.rpc_answer_sync_ledger_query(),
-                    AnswerSyncLedgerQueryV2::NAME,
-                ),
-                GetStagedLedgerAuxAndPendingCoinbasesAtHashV2::NAME => (
-                    limits.rpc_get_staged_ledger(),
-                    GetStagedLedgerAuxAndPendingCoinbasesAtHashV2::NAME,
-                ),
-                GetTransitionChainV2::NAME => (
-                    limits.rpc_get_transition_chain(),
-                    GetTransitionChainV2::NAME,
-                ),
-                GetSomeInitialPeersV1ForV2::NAME => (
-                    limits.rpc_get_some_initial_peers(),
-                    GetSomeInitialPeersV1ForV2::NAME,
-                ),
-                _ => (Limit::Some(0), b"<unimplemented>"),
-            }
         } else {
-            (limits.rpc_service_message(), b"<service_messages>")
+            let rank = |limit: Limit<usize>| match limit {
+                Limit::Some(n) => n,
+                Limit::Unlimited => usize::MAX,
+            };
+            self.pending_outgoing_iter()
+                .map(|query| limit_for_tag(query.tag.as_ref(), limits))
+                .max_by_key(|(limit, _)| rank(*limit))
+                .unwrap_or_else(|| (limits.rpc_service_message(), b"<service_messages>"))
         };
-        let kind = String::from_utf8_lossy(kind);
-        if len > limit {
-            Err(P2pNetworkRpcError::Limit(kind.into_owned(), len, limit))
-        } else {
-            Ok(())
-        }
+        check_limit(len, limit, kind)
+    }
+}
+
+fn limit_for_tag(tag: &[u8], limits: &P2pLimits) -> (Limit<usize>, &'static [u8]) {
+    use mina_p2p_messages::rpc::*;
+    match tag {
+        GetCompletedSnarksV1::NAME => (
+            Limit::Some(rpc::MAX_COMPLETED_SNARKS_BYTES),
+            GetCompletedSnarksV1::NAME,
+        ),
+        GetBestTipV2::NAME => (limits.rpc_get_best_tip(), GetBestTipV2::NAME),
+        AnswerSyncLedgerQueryV2::NAME => (
+            limits.rpc_answer_sync_ledger_query(),
+            AnswerSyncLedgerQueryV2::NAME,
+        ),
+        GetStagedLedgerAuxAndPendingCoinbasesAtHashV2::NAME => (
+            limits.rpc_get_staged_ledger(),
+            GetStagedLedgerAuxAndPendingCoinbasesAtHashV2::NAME,
+        ),
+        GetTransitionChainV2::NAME => (
+            limits.rpc_get_transition_chain(),
+            GetTransitionChainV2::NAME,
+        ),
+        GetSomeInitialPeersV1ForV2::NAME => (
+            limits.rpc_get_some_initial_peers(),
+            GetSomeInitialPeersV1ForV2::NAME,
+        ),
+        _ => (Limit::Some(0), b"<unimplemented>"),
+    }
+}
+
+fn check_limit(len: usize, limit: Limit<usize>, kind: &[u8]) -> Result<(), P2pNetworkRpcError> {
+    if len > limit {
+        Err(P2pNetworkRpcError::Limit(
+            String::from_utf8_lossy(kind).into_owned(),
+            len,
+            limit,
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -823,9 +943,9 @@ impl P2pNetworkRpcState {
 struct TakenIncoming {
     /// The error that stopped the stream.
     error: Option<P2pNetworkRpcError>,
-    /// The query whose answer was discarded for the large block answer
-    /// budget, and the answer's length.
-    deferred: Option<(QueryHeader, usize)>,
+    /// Queries whose answers were discarded for the large block answer
+    /// budget, and each answer's length.
+    deferred: Vec<(QueryHeader, usize)>,
 }
 
 /// Appends `bytes` to `buf`, which holds the start of a message of `len`
@@ -1472,7 +1592,7 @@ mod block_answer_limit_tests {
             let taken = feed(&mut rpc, &message, 64 * 1024, 0);
             assert!(taken
                 .iter()
-                .all(|t| t.error.is_none() && t.deferred.is_none()));
+                .all(|t| t.error.is_none() && t.deferred.is_empty()));
             assert_eq!(&*the_response(&mut rpc).0, &payload[..]);
         }
     }
@@ -1490,14 +1610,14 @@ mod block_answer_limit_tests {
         let taken = feed(&mut rpc, head, 64 * 1024, 0);
         assert!(taken
             .iter()
-            .all(|t| t.error.is_none() && t.deferred.is_none()));
+            .all(|t| t.error.is_none() && t.deferred.is_empty()));
         assert_eq!(rpc.buffer.len(), 8 + len - 1);
         assert_eq!(rpc.buffer.capacity(), 8 + len);
         assert_eq!(rpc.incoming_budgeted, len);
         assert!(rpc.incoming.is_empty());
 
         let taken = rpc.take_incoming(last, &P2pLimits::default(), 0);
-        assert!(taken.error.is_none() && taken.deferred.is_none());
+        assert!(taken.error.is_none() && taken.deferred.is_empty());
         assert_eq!(
             the_response(&mut rpc).0.len(),
             len - (answer(vec![]).len() - 8)
@@ -1533,7 +1653,7 @@ mod block_answer_limit_tests {
         let full = P2pLimits::RPC_LARGE_BLOCK_ANSWERS_BUDGET - len + 1;
         let mut rpc = waiting_for(rpc::GetTransitionChainV2::NAME);
         let taken = feed(&mut rpc, &message, 64 * 1024, full);
-        let deferred: Vec<_> = taken.into_iter().filter_map(|t| t.deferred).collect();
+        let deferred: Vec<_> = taken.into_iter().flat_map(|t| t.deferred).collect();
         assert_eq!(deferred.len(), 1);
         assert_eq!((deferred[0].0.id, deferred[0].1), (ID, len));
         assert!(rpc.pending.is_none());
@@ -1559,7 +1679,7 @@ mod block_answer_limit_tests {
         // Just within the budget, the same answer is read.
         let mut rpc = waiting_for(rpc::GetTransitionChainV2::NAME);
         let taken = feed(&mut rpc, &message, 64 * 1024, full - 1);
-        assert!(taken.iter().all(|t| t.deferred.is_none()));
+        assert!(taken.iter().all(|t| t.deferred.is_empty()));
         assert_eq!(
             the_response(&mut rpc).0.len(),
             len - (answer(vec![]).len() - 8)
@@ -1585,7 +1705,7 @@ mod block_answer_limit_tests {
         let mut stream = rest.to_vec();
         stream.extend_from_slice(&next);
         let taken = rpc.take_incoming(&stream, &P2pLimits::default(), 0);
-        assert!(taken.error.is_none() && taken.deferred.is_none());
+        assert!(taken.error.is_none() && taken.deferred.is_empty());
         assert_eq!(the_response(&mut rpc).0.len(), declared(&next) - 2);
     }
 
@@ -1597,13 +1717,13 @@ mod block_answer_limit_tests {
         let message = answer_of_len(P2pLimits::RPC_BLOCK_ANSWER_UNBUDGETED);
         let mut rpc = waiting_for(rpc::GetTransitionChainV2::NAME);
         let taken = feed(&mut rpc, &message, 64 * 1024, full);
-        assert!(taken.iter().all(|t| t.deferred.is_none()));
+        assert!(taken.iter().all(|t| t.deferred.is_empty()));
         the_response(&mut rpc);
 
         let message = answer_of_len(8 * 1024 * 1024);
         let mut rpc = waiting_for(rpc::GetStagedLedgerAuxAndPendingCoinbasesAtHashV2::NAME);
         let taken = feed(&mut rpc, &message, 64 * 1024, full);
-        assert!(taken.iter().all(|t| t.deferred.is_none()));
+        assert!(taken.iter().all(|t| t.deferred.is_empty()));
         assert_eq!(rpc.incoming_budgeted, 0);
         the_response(&mut rpc);
     }
@@ -1633,5 +1753,177 @@ mod block_answer_limit_tests {
         let rpc = waiting_for(rpc::GetTransitionChainV2::NAME);
         rpc.check_rpc_limit(len, &limits).unwrap();
         assert!(rpc.check_rpc_limit(MAX_RPC_SIZE + 1, &limits).is_err());
+    }
+
+    /// Multiple concurrent `AnswerSyncLedgerQueryV2` queries on an outgoing
+    /// libp2p stream correlate out-of-order responses by query id while keeping
+    /// `awaits_block_answer()` false and enforcing the ledger-query size limit.
+    #[test]
+    fn pipelined_outgoing_ledger_queries_correlate_out_of_order() {
+        let addr = ConnectionAddr {
+            sock_addr: "127.0.0.1:8302".parse().unwrap(),
+            incoming: false,
+        };
+        let mut rpc = P2pNetworkRpcState::new(addr, 1);
+        for id in 10..14u64 {
+            rpc.pending_outgoing.insert(
+                id,
+                QueryHeader {
+                    tag: rpc::AnswerSyncLedgerQueryV2::NAME.into(),
+                    version: 2,
+                    id,
+                },
+            );
+        }
+        assert!(!rpc.awaits_block_answer());
+        let limits = P2pLimits::default();
+
+        let mut stream = Vec::new();
+        for id in [12u64, 10, 13, 11] {
+            stream.extend_from_slice(
+                &RpcMessage::Response {
+                    header: ResponseHeader { id },
+                    bytes: vec![id as u8; 16].into(),
+                }
+                .into_bytes(),
+            );
+        }
+        let taken = rpc.take_incoming(&stream, &limits, 0);
+        assert!(taken.error.is_none() && taken.deferred.is_empty());
+        assert_eq!(rpc.incoming.len(), 4);
+
+        for expected_id in [12u64, 10, 13, 11] {
+            let Some(RpcMessage::Response { header, bytes }) = rpc.incoming.pop_front() else {
+                panic!("expected response");
+            };
+            assert_eq!(header.id, expected_id);
+            assert_eq!(&*bytes.0, &[expected_id as u8; 16]);
+            assert_eq!(
+                rpc.pending_outgoing_get(header.id).map(|q| q.tag.as_ref()),
+                Some(rpc::AnswerSyncLedgerQueryV2::NAME)
+            );
+            rpc.pending_outgoing.remove(&header.id);
+        }
+        assert!(rpc.pending_outgoing.is_empty());
+    }
+
+    /// On a multiplexed outgoing stream carrying both a block query (32 MiB
+    /// limit) and a ledger query (1,000,000-byte limit), an oversized ledger
+    /// answer is rejected immediately after peeking its response header.
+    #[test]
+    fn multiplexed_ledger_response_enforces_ledger_limit_before_buffering() {
+        let addr = ConnectionAddr {
+            sock_addr: "127.0.0.1:8302".parse().unwrap(),
+            incoming: false,
+        };
+        let mut rpc = P2pNetworkRpcState::new(addr, 1);
+        rpc.pending_outgoing.insert(
+            1,
+            QueryHeader {
+                tag: rpc::GetTransitionChainV2::NAME.into(),
+                version: 2,
+                id: 1,
+            },
+        );
+        rpc.pending_outgoing.insert(
+            2,
+            QueryHeader {
+                tag: rpc::AnswerSyncLedgerQueryV2::NAME.into(),
+                version: 2,
+                id: 2,
+            },
+        );
+        // Multiplexed stream leaves the legacy singleton `pending` cleared.
+        rpc.pending = None;
+
+        let limits = P2pLimits::default();
+        let ledger_limit = match limits.rpc_answer_sync_ledger_query() {
+            Limit::Some(n) => n,
+            Limit::Unlimited => panic!("expected finite ledger limit"),
+        };
+        let mut header = Vec::new();
+        MessageHeader::Response(ResponseHeader { id: 2 })
+            .binprot_write(&mut header)
+            .unwrap();
+        let oversized_len = ledger_limit + 1;
+        let mut frame = (oversized_len as u64).to_le_bytes().to_vec();
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&[0u8; 4096]);
+
+        let taken = rpc.take_incoming(&frame, &limits, 0);
+        assert!(matches!(
+            taken.error,
+            Some(P2pNetworkRpcError::Limit(ref kind, len, limit))
+                if kind == rpc::AnswerSyncLedgerQueryV2::NAME_STR
+                    && len == oversized_len
+                    && limit == Limit::Some(ledger_limit)
+        ));
+        assert!(rpc.error.is_some());
+        assert!(rpc.buffer.len() <= 8 + 10);
+        assert!(rpc.incoming.is_empty());
+    }
+
+    /// When a multiplexed stream discards a large block answer under budget
+    /// pressure (with `pending == None`), it reports and removes that exact
+    /// block query ID and continues reading subsequent ledger answers.
+    #[test]
+    fn multiplexed_large_block_discard_defers_exact_query_id() {
+        let addr = ConnectionAddr {
+            sock_addr: "127.0.0.1:8302".parse().unwrap(),
+            incoming: false,
+        };
+        let mut rpc = P2pNetworkRpcState::new(addr, 1);
+        rpc.pending_outgoing.insert(
+            10,
+            QueryHeader {
+                tag: rpc::AnswerSyncLedgerQueryV2::NAME.into(),
+                version: 2,
+                id: 10,
+            },
+        );
+        rpc.pending_outgoing.insert(
+            20,
+            QueryHeader {
+                tag: rpc::GetTransitionChainV2::NAME.into(),
+                version: 2,
+                id: 20,
+            },
+        );
+        rpc.pending = None;
+
+        let block_msg = RpcMessage::Response {
+            header: ResponseHeader { id: 20 },
+            bytes: chain_answer(vec![0u8; 4_000_000]).into(),
+        }
+        .into_bytes();
+        let block_len = declared(&block_msg);
+        let ledger_msg = RpcMessage::Response {
+            header: ResponseHeader { id: 10 },
+            bytes: vec![0xAB; 32].into(),
+        }
+        .into_bytes();
+
+        let mut stream = block_msg;
+        stream.extend_from_slice(&ledger_msg);
+
+        let full = P2pLimits::RPC_LARGE_BLOCK_ANSWERS_BUDGET - block_len + 1;
+        let taken = feed(&mut rpc, &stream, 64 * 1024, full);
+        assert!(taken.iter().all(|t| t.error.is_none()));
+        let deferred: Vec<_> = taken.into_iter().flat_map(|t| t.deferred).collect();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].0.id, 20);
+        assert_eq!(deferred[0].1, block_len);
+        assert!(rpc.pending_outgoing_get(20).is_none());
+        assert!(rpc.pending_outgoing_get(10).is_some());
+        assert_eq!(rpc.skip_remaining, 0);
+        assert_eq!(rpc.incoming_budgeted, 0);
+        assert_eq!(rpc.incoming.len(), 1);
+        match rpc.incoming.pop_front() {
+            Some(RpcMessage::Response { header, bytes }) => {
+                assert_eq!(header.id, 10);
+                assert_eq!(&*bytes.0, &[0xAB; 32]);
+            }
+            other => panic!("expected ledger response, got {other:?}"),
+        }
     }
 }

@@ -299,7 +299,7 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierSyncAction {
             ),
             TransitionFrontierSyncAction::BlocksPeersQuery => {
                 let peers_available = state.p2p.ready_peers_iter().any(|(id, p)| {
-                    p.channels.can_send_sync_request()
+                    p.channels.can_send_block_request()
                         && state.transition_frontier.block_peer_query_ready(id, time)
                 });
                 let sync = &state.transition_frontier.sync;
@@ -317,7 +317,7 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierSyncAction {
                 let check_peer_available = state
                     .p2p
                     .get_ready_peer(peer_id)
-                    .is_some_and(|p| p.channels.can_send_sync_request());
+                    .is_some_and(|p| p.channels.can_send_block_request());
 
                 check_next_hash
                     && check_peer_available
@@ -336,7 +336,7 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierSyncAction {
                 let check_peer_available = state
                     .p2p
                     .get_ready_peer(peer_id)
-                    .is_some_and(|p| p.channels.can_send_sync_request());
+                    .is_some_and(|p| p.channels.can_send_block_request());
 
                 check_next_hash
                     && check_peer_available

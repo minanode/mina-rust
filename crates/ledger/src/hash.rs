@@ -2,7 +2,7 @@ use mina_curves::pasta::Fp;
 use mina_signer::CompressedPubKey;
 
 use crate::{proofs::witness::Witness, scan_state::currency};
-use poseidon::hash::{hash_with_kimchi, Inputs, LazyParam};
+use poseidon::hash::{Inputs, LazyParam};
 
 pub trait ToInputs {
     fn to_inputs(&self, inputs: &mut Inputs);
@@ -16,7 +16,7 @@ pub trait ToInputs {
     fn hash_with_param(&self, param: &LazyParam) -> Fp {
         let mut inputs = Inputs::new();
         self.to_inputs(&mut inputs);
-        hash_with_kimchi(param, &inputs.to_fields())
+        inputs.hash_with_kimchi(param)
     }
 
     fn checked_hash_with_param(&self, param: &LazyParam, w: &mut Witness<Fp>) -> Fp {

@@ -44,7 +44,7 @@ fn profile_a_restore_of_a_real_store() {
     let started = Instant::now();
     let verifier = BlockProofVerifier {
         index: BlockVerifier::from_index(block_verifier_index_of(&network).unwrap()),
-        srs: mina_snark::get_srs(),
+        srs: mina_snark::get_srs().into(),
     };
     TransactionVerifier::make();
     eprintln!("verifiers: {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
@@ -109,7 +109,7 @@ fn replay_blocks(restored: crate::persist::load::Restored) {
             .then_some(ledger::staged_ledger::staged_ledger::SkipVerification::All);
         let applying = Instant::now();
         let result = ctx
-            .block_apply_with(block, pred, skip, true)
+            .block_apply_with(block, pred, skip, true, false)
             .expect("a restored block applies");
         times.push(applying.elapsed().as_secs_f64() * 1e3);
         pred = AppliedBlock {

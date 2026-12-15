@@ -12,12 +12,25 @@ pub type P2pChannelsRpcActionWithMetaRef<'a> = redux::ActionWithMeta<&'a P2pChan
 /// libp2p peer, and what we assume a WebRTC peer takes when it advertises no
 /// limit of its own. A peer that sends one more is disconnected.
 pub const MAX_P2P_RPC_REMOTE_CONCURRENT_REQUESTS: usize = 5;
+/// The most concurrent `LedgerQuery` RPCs we pipeline to a single libp2p peer
+/// at once. Stays below [`MAX_P2P_RPC_REMOTE_CONCURRENT_REQUESTS`] (safe for
+/// Mina Rust peers) and far below OCaml's `Answer_sync_ledger_query` rate
+/// limit (`655,360` per 5 min per peer). Other libp2p RPCs keep a single slot.
+pub const MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS: usize = 4;
+/// The most concurrent `LedgerQuery` RPCs we pipeline to a verified OCaml
+/// libp2p peer (`Answer_sync_ledger_query` allows `2^17 = 131,072` req/min).
+pub const MAX_P2P_RPC_OCAML_PIPELINE_REQUESTS: usize = 40;
 /// The same for a WebRTC peer, which we advertise in our offers and answers
 /// (`max_rpc_requests`), so that a peer that knows it can pipeline this many
 /// sync requests to us. A browser far from its relay needs a deeper
 /// pipeline: each request waits a round trip, so five ledger queries of
 /// about 33 KB held a browser 170 ms away to about 1 MB/s from each relay.
 pub const MAX_P2P_RPC_WEBRTC_CONCURRENT_REQUESTS: usize = 16;
+/// The most sync requests we keep unanswered with one libp2p peer unless the
+/// node is told otherwise ([`crate::P2pLimits::sync_requests_per_peer`]). With
+/// 40, a node on a slow link has about three times the request timeouts and
+/// syncs no sooner. With 8, one far from its peers syncs more slowly.
+pub const DEFAULT_SYNC_REQUESTS_PER_PEER: usize = 16;
 
 #[derive(Serialize, Deserialize, Debug, Clone, ActionEvent)]
 #[action_event(fields(display(peer_id)))]

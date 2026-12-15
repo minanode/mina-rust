@@ -137,18 +137,26 @@ fn write_cache(kind: Kind, index: &VerifierIndex<Fq>, digest: &[u8]) -> anyhow::
         anyhow::bail!("cannot get parent for {path:?}");
     };
     std::fs::create_dir_all(parent).context("creating cache file parent directory")?;
-    let mut file = File::create(path).context("creating cache file")?;
+    static CACHE_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CACHE_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("postcard.tmp.{}.{seq}", std::process::id()));
+    let mut file = File::create(&tmp_path).context("creating cache temp file")?;
     file.write_all(digest).context("storing source digest")?;
     file.write_all(&hasher.finalize())
         .context("storing verifier index digest")?;
     file.write_all(&bytes)
         .context("storing verifier index into cache file")?;
+    file.flush().context("flushing verifier index cache file")?;
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).context("renaming verifier index cache file");
+    }
     Ok(())
 }
 
 macro_rules! make_with_ext_cache {
     ($kind: expr, $data: expr) => {{
-        let verifier_index: VerifierIndex<Fq> = serde_json::from_str($data).unwrap();
         let mut hasher = Sha256::new();
         hasher.update($data);
         let src_index_digest = hasher.finalize();
@@ -161,7 +169,7 @@ macro_rules! make_with_ext_cache {
         match cache {
             Ok(verifier_index) => {
                 debug!(system_time(); "Verifier index is loaded");
-                verifier_index
+                Arc::new(verifier_index)
             }
             Err(err) => {
                 if is_not_cached(&err) {
@@ -174,12 +182,22 @@ macro_rules! make_with_ext_cache {
                 } else {
                     warn!(system_time(); "Cannot load verifier index: {err:#}");
                 }
-                let index = make_verifier_index(verifier_index);
+                let verifier_index: VerifierIndex<Fq> = serde_json::from_str($data).unwrap();
+                let index = Arc::new(make_verifier_index(verifier_index));
                 #[cfg(not(target_family = "wasm"))]
-                if let Err(err) = write_cache($kind, &index, &src_index_digest) {
-                    warn!(system_time(); "Cannot store verifier index to cache file: {err}");
-                } else {
-                    debug!(system_time(); "Stored verifier index to cache file");
+                {
+                    let kind = $kind;
+                    let index_for_cache = Arc::clone(&index);
+                    let digest: [u8; 32] = src_index_digest.into();
+                    let _ = std::thread::Builder::new()
+                        .name("verifier-cache-write".into())
+                        .spawn(move || {
+                            if let Err(err) = write_cache(kind, &index_for_cache, &digest) {
+                                warn!(system_time(); "Cannot store verifier index to cache file: {err}");
+                            } else {
+                                debug!(system_time(); "Stored verifier index to cache file");
+                            }
+                        });
                 }
                 index
             }
@@ -196,24 +214,58 @@ fn is_not_cached(error: &anyhow::Error) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn make_with_ext_cache(kind: Kind, data: &str) -> VerifierIndex<Fq> {
+fn make_with_ext_cache(kind: Kind, data: &str) -> Arc<VerifierIndex<Fq>> {
     make_with_ext_cache!(kind, data)
 }
 
 #[cfg(target_family = "wasm")]
-async fn make_with_ext_cache(kind: Kind, data: &str) -> VerifierIndex<Fq> {
+async fn make_with_ext_cache(kind: Kind, data: &str) -> Arc<VerifierIndex<Fq>> {
     make_with_ext_cache!(kind, data)
+}
+
+#[derive(Debug, Clone)]
+enum VerifierSlot {
+    Ready(Arc<VerifierIndex<Fq>>),
+    Lazy(Arc<std::sync::OnceLock<Arc<VerifierIndex<Fq>>>>),
 }
 
 /// Verifier index for block proofs (consensus layer / block selection).
 /// Lazily initialized and cached globally.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct BlockVerifier(Arc<VerifierIndex<Fq>>);
+#[derive(Debug, Clone)]
+pub struct BlockVerifier(VerifierSlot);
 
 /// Verifier index for transaction proofs (execution layer / transaction confirmation).
 /// Lazily initialized and cached globally.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct TransactionVerifier(Arc<VerifierIndex<Fq>>);
+#[derive(Debug, Clone)]
+pub struct TransactionVerifier(VerifierSlot);
+
+impl Serialize for BlockVerifier {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BlockVerifier {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(VerifierSlot::Ready(Arc::new(
+            VerifierIndex::<Fq>::deserialize(deserializer)?,
+        ))))
+    }
+}
+
+impl Serialize for TransactionVerifier {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TransactionVerifier {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(VerifierSlot::Ready(Arc::new(
+            VerifierIndex::<Fq>::deserialize(deserializer)?,
+        ))))
+    }
+}
 
 static BLOCK_VERIFIER: OnceCell<BlockVerifier> = OnceCell::new();
 static TX_VERIFIER: OnceCell<TransactionVerifier> = OnceCell::new();
@@ -239,7 +291,7 @@ impl BlockVerifier {
     /// [`super::fork_circuits`]). Only before the verifier is first made.
     pub fn install(index: VerifierIndex<Fq>) -> Result<(), String> {
         BLOCK_VERIFIER
-            .set(Self(Arc::new(index)))
+            .set(Self(VerifierSlot::Ready(Arc::new(index))))
             .map_err(|_| "the block verifier was already made".to_owned())
     }
 
@@ -247,7 +299,31 @@ impl BlockVerifier {
     /// for tests that check another network's blocks
     /// ([`block_verifier_index_of`]).
     pub fn from_index(index: VerifierIndex<Fq>) -> Self {
-        Self(Arc::new(index))
+        Self(VerifierSlot::Ready(Arc::new(index)))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn ready_arc(&self) -> Arc<VerifierIndex<Fq>> {
+        match &self.0 {
+            VerifierSlot::Ready(arc) => arc.clone(),
+            VerifierSlot::Lazy(_) => unreachable!(),
+        }
+    }
+
+    fn resolve_lazy(cell: &std::sync::OnceLock<Arc<VerifierIndex<Fq>>>) -> &Arc<VerifierIndex<Fq>> {
+        if let Some(arc) = cell.get() {
+            return arc;
+        }
+        let arc = Self::make_arc();
+        let _ = cell.set(arc);
+        cell.get().expect("lazy block verifier initialized")
+    }
+
+    pub fn into_arc(self) -> Arc<VerifierIndex<Fq>> {
+        match self.0 {
+            VerifierSlot::Ready(arc) => arc,
+            VerifierSlot::Lazy(cell) => Self::resolve_lazy(&cell).clone(),
+        }
     }
 
     fn src_json() -> &'static str {
@@ -277,31 +353,82 @@ impl TransactionVerifier {
     pub fn get() -> Option<Self> {
         TX_VERIFIER.get().cloned()
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn ready_arc(&self) -> Arc<VerifierIndex<Fq>> {
+        match &self.0 {
+            VerifierSlot::Ready(arc) => arc.clone(),
+            VerifierSlot::Lazy(_) => unreachable!(),
+        }
+    }
+
+    fn resolve_lazy(cell: &std::sync::OnceLock<Arc<VerifierIndex<Fq>>>) -> &Arc<VerifierIndex<Fq>> {
+        if let Some(arc) = cell.get() {
+            return arc;
+        }
+        let arc = Self::make_arc();
+        let _ = cell.set(arc);
+        cell.get().expect("lazy transaction verifier initialized")
+    }
+
+    pub fn into_arc(self) -> Arc<VerifierIndex<Fq>> {
+        match self.0 {
+            VerifierSlot::Ready(arc) => arc,
+            VerifierSlot::Lazy(cell) => Self::resolve_lazy(&cell).clone(),
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl BlockVerifier {
+    fn make_arc() -> Arc<VerifierIndex<Fq>> {
+        if let Some(existing) = BLOCK_VERIFIER.get() {
+            return existing.ready_arc();
+        }
+        // Build outside the `OnceLock` so a caller warming the index on a
+        // cache miss (which builds the wrap SRS on Rayon) never blocks Rayon
+        // workers dereferencing the same verifier.
+        let built = Self(VerifierSlot::Ready(make_with_ext_cache(
+            Self::kind(),
+            Self::src_json(),
+        )));
+        let _ = BLOCK_VERIFIER.set(built);
+        BLOCK_VERIFIER
+            .get()
+            .expect("block verifier initialized")
+            .ready_arc()
+    }
+
     /// Creates or returns cached block verifier index from embedded JSON data.
     /// Network-specific (mainnet/devnet). Uses external cache for faster loading.
     pub fn make() -> Self {
-        BLOCK_VERIFIER
-            .get_or_init(|| {
-                Self(Arc::new(make_with_ext_cache(
-                    Self::kind(),
-                    Self::src_json(),
-                )))
-            })
-            .clone()
+        Self(VerifierSlot::Ready(Self::make_arc()))
+    }
+
+    /// Returns a lazy handle immediately without blocking startup.
+    pub fn make_lazy() -> Self {
+        Self(VerifierSlot::Lazy(Arc::new(std::sync::OnceLock::new())))
     }
 }
 
 #[cfg(target_family = "wasm")]
 impl BlockVerifier {
+    fn make_arc() -> Arc<VerifierIndex<Fq>> {
+        match BLOCK_VERIFIER
+            .get()
+            .expect("block verifier not initialized")
+            .0
+        {
+            VerifierSlot::Ready(ref arc) => arc.clone(),
+            VerifierSlot::Lazy(_) => unreachable!(),
+        }
+    }
+
     pub async fn make() -> Self {
         if let Some(v) = BLOCK_VERIFIER.get() {
             v.clone()
         } else {
-            let verifier = Self(Arc::new(
+            let verifier = Self(VerifierSlot::Ready(
                 make_with_ext_cache(Self::kind(), Self::src_json()).await,
             ));
             BLOCK_VERIFIER.get_or_init(move || verifier).clone()
@@ -311,27 +438,53 @@ impl BlockVerifier {
 
 #[cfg(not(target_family = "wasm"))]
 impl TransactionVerifier {
-    /// Creates or returns cached transaction verifier index from embedded JSON.
+    fn make_arc() -> Arc<VerifierIndex<Fq>> {
+        if let Some(existing) = TX_VERIFIER.get() {
+            return existing.ready_arc();
+        }
+        // Build outside the `OnceLock` so a caller warming the index on a
+        // cache miss never blocks Rayon workers dereferencing the same verifier.
+        let built = Self(VerifierSlot::Ready(make_with_ext_cache(
+            Self::kind(),
+            Self::src_json(),
+        )));
+        let _ = TX_VERIFIER.set(built);
+        TX_VERIFIER
+            .get()
+            .expect("transaction verifier initialized")
+            .ready_arc()
+    }
+
+    /// Creates or returns cached transaction verifier index from embedded JSON data.
     /// Network-specific (mainnet/devnet). Uses external cache for faster loading.
     pub fn make() -> Self {
-        TX_VERIFIER
-            .get_or_init(|| {
-                Self(Arc::new(make_with_ext_cache(
-                    Self::kind(),
-                    Self::src_json(),
-                )))
-            })
-            .clone()
+        Self(VerifierSlot::Ready(Self::make_arc()))
+    }
+
+    /// Returns a lazy handle immediately without blocking startup.
+    pub fn make_lazy() -> Self {
+        Self(VerifierSlot::Lazy(Arc::new(std::sync::OnceLock::new())))
     }
 }
 
 #[cfg(target_family = "wasm")]
 impl TransactionVerifier {
+    fn make_arc() -> Arc<VerifierIndex<Fq>> {
+        match TX_VERIFIER
+            .get()
+            .expect("transaction verifier not initialized")
+            .0
+        {
+            VerifierSlot::Ready(ref arc) => arc.clone(),
+            VerifierSlot::Lazy(_) => unreachable!(),
+        }
+    }
+
     pub async fn make() -> Self {
         if let Some(v) = TX_VERIFIER.get() {
             v.clone()
         } else {
-            let verifier = Self(Arc::new(
+            let verifier = Self(VerifierSlot::Ready(
                 make_with_ext_cache(Self::kind(), Self::src_json()).await,
             ));
             TX_VERIFIER.get_or_init(move || verifier).clone()
@@ -343,7 +496,10 @@ impl std::ops::Deref for BlockVerifier {
     type Target = VerifierIndex<Fq>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        match &self.0 {
+            VerifierSlot::Ready(arc) => arc,
+            VerifierSlot::Lazy(cell) => Self::resolve_lazy(cell),
+        }
     }
 }
 
@@ -351,19 +507,22 @@ impl std::ops::Deref for TransactionVerifier {
     type Target = VerifierIndex<Fq>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        match &self.0 {
+            VerifierSlot::Ready(arc) => arc,
+            VerifierSlot::Lazy(cell) => Self::resolve_lazy(cell),
+        }
     }
 }
 
 impl From<BlockVerifier> for Arc<VerifierIndex<Fq>> {
     fn from(value: BlockVerifier) -> Self {
-        value.0
+        value.into_arc()
     }
 }
 
 impl From<TransactionVerifier> for Arc<VerifierIndex<Fq>> {
     fn from(value: TransactionVerifier) -> Self {
-        value.0
+        value.into_arc()
     }
 }
 
@@ -437,8 +596,21 @@ fn make_verifier_index(index: VerifierIndex<Fq>) -> VerifierIndex<Fq> {
         },
     };
 
+    // Reuse the process-wide Pallas SRS and cached Lagrange basis when the
+    // verifier index uses the standard wrap size (`2^15 = 32768`), matching
+    // `zkapp_verifier_srs` so BlockVerifier and TransactionVerifier do not
+    // reconstruct identical SRS points and Lagrange bases at startup. On native
+    // builds, populate the shared SRS in parallel on the Rayon pool here (only
+    // on a cache miss, so warm restarts loading cached `.postcard` verifiers do
+    // not build an unused wrap SRS).
     // <https://github.com/o1-labs/proof-systems/blob/2702b09063c7a48131173d78b6cf9408674fd67e/kimchi/src/verifier_index.rs#L310-L314>
-    let srs = {
+    let srs = if max_poly_size == 1 << BACKEND_TOCK_ROUNDS_N {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let _ = crate::verifier::get_srs_parallel::<Fq>();
+        }
+        zkapp_verifier_srs(domain)
+    } else {
         let srs = SRS::create(max_poly_size);
         srs.get_lagrange_basis(domain);
         Arc::new(srs)
@@ -544,6 +716,25 @@ fn zkapp_index_template(log2_size: u64) -> Arc<VerifierIndex<Fq>> {
     lock(&ZKAPP_INDEX_TEMPLATES)[slot]
         .get_or_insert(template)
         .clone()
+}
+
+/// Warm the wrap-curve (`Fq` / Pallas) SRS, Lagrange bases, and zkApp verifier
+/// index templates (`2^13`, `2^14`, `2^15`) in parallel on Rayon so the first
+/// zkApp verification does not stall the ledger thread (~4 s in WASM).
+pub fn warm_zkapp_verifier_srs_parallel() {
+    use rayon::prelude::*;
+
+    if mina_core::thread::is_rayon_pool_ready() {
+        let _ = crate::verifier::get_srs_parallel::<Fq>();
+        [13u64, 14, 15].into_par_iter().for_each(|log2_size| {
+            let _ = zkapp_index_template(log2_size);
+        });
+    } else {
+        let _ = crate::verifier::get_srs::<Fq>();
+        for log2_size in [13u64, 14, 15] {
+            let _ = zkapp_index_template(log2_size);
+        }
+    }
 }
 
 /// <https://github.com/MinaProtocol/mina/blob/bfd1009abdbee78979ff0343cc73a3480e862f58/src/lib/pickles/side_loaded_verification_key.ml#L206>
@@ -856,5 +1047,22 @@ mod rc7_cache_tests {
         assert!(!super::is_not_cached(&anyhow::anyhow!(
             "source digest verification failed"
         )));
+    }
+
+    #[test]
+    fn block_and_transaction_verifiers_share_wrap_srs() {
+        use ark_poly::EvaluationDomain as _;
+
+        let block = super::block_verifier_index_of("mainnet").unwrap();
+        let tx = super::transaction_verifier_index_of("mainnet").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&block.srs, &tx.srs));
+        assert!(std::sync::Arc::ptr_eq(
+            &block.srs,
+            &crate::verifier::get_srs::<mina_curves::pasta::Fq>(),
+        ));
+        assert!(block
+            .srs
+            .lagrange_bases()
+            .contains_key(&block.domain.size()));
     }
 }

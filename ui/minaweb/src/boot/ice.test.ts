@@ -466,3 +466,22 @@ test("one list is taken as it is, so a static file still works", () => {
     null,
   ]);
 });
+
+test("webrtcConnectionHasTurn reflects active and renewed ICE servers", () => {
+  const hasTurn = (
+    transport as { webrtcConnectionHasTurn(c: unknown): boolean }
+  ).webrtcConnectionHasTurn;
+  expect(
+    hasTurn(new ProbeConnection({ iceServers: [{ urls: "stun:a.example.org" }] })),
+  ).toBe(false);
+  expect(
+    hasTurn(
+      new ProbeConnection({
+        iceServers: [
+          { urls: ["stun:a.example.org", "TURNS:a.example.org:5349?transport=tcp"] },
+        ],
+      }),
+    ),
+  ).toBe(true);
+  expect(hasTurn(new ProbeConnection({ iceServers: [] }))).toBe(false);
+});

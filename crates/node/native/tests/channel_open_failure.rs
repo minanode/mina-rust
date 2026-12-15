@@ -59,9 +59,9 @@ fn opened_error_crosses_event_boundary_and_settles_once() {
         ledger: mina_node::LedgerConfig {},
         snark: mina_node::SnarkConfig {
             block_verifier_index: BlockVerifier::make(),
-            block_verifier_srs: get_srs(),
+            block_verifier_srs: get_srs().into(),
             work_verifier_index: TransactionVerifier::make(),
-            work_verifier_srs: get_srs(),
+            work_verifier_srs: get_srs().into(),
         },
         p2p: mina_node::P2pConfig {
             libp2p_port: None,

@@ -84,9 +84,9 @@ pub(crate) fn fresh_state() -> State {
         ledger: LedgerConfig {},
         snark: SnarkConfig {
             block_verifier_index: BlockVerifier::make(),
-            block_verifier_srs: srs.clone(),
+            block_verifier_srs: srs.clone().into(),
             work_verifier_index: TransactionVerifier::make(),
-            work_verifier_srs: srs,
+            work_verifier_srs: srs.into(),
         },
         p2p: P2pConfig {
             libp2p_port: None,

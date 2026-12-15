@@ -70,6 +70,19 @@ pub fn effects<S: Service>(store: &mut Store<S>, action: ActionWithMeta) {
             if store.state().p2p.ready().is_some() {
                 // Within the best tip budget, and once per peer per candidate.
                 store.dispatch(TransitionFrontierCandidateAction::ChainProofPeersQuery);
+                let prefetch_due = store
+                    .state()
+                    .transition_frontier
+                    .prefetch
+                    .last_poll_at
+                    .is_none_or(|t| {
+                        meta.time()
+                            .checked_sub(t)
+                            .is_some_and(|d| d >= std::time::Duration::from_millis(25))
+                    });
+                if prefetch_due {
+                    store.dispatch(TransitionFrontierAction::PrefetchPoll);
+                }
                 p2p_request_best_tips_of_new_peers(store);
                 p2p_request_transactions_if_needed(store);
                 p2p_request_snarks_if_needed(store);
@@ -238,7 +251,7 @@ pub(crate) fn bootstrap_best_tip_requests(
                     .is_none_or(|last| last < peer.connected_since);
             let refresh = no_target && peer.best_tip.as_ref().is_none_or(stale_hint);
             (new_peer || refresh)
-                && peer.channels.rpc.can_send_request()
+                && peer.channels.can_send_rpc(&P2pRpcRequest::BestTipWithProof)
                 && p2p.is_best_tip_request_within_budget(peer_id, time)
         })
         .map(|(peer_id, peer)| (*peer_id, peer.channels.next_local_rpc_id()))

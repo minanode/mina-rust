@@ -327,12 +327,15 @@ impl P2pState {
                 // `kademlia_bootstrap` after the last ended, only while we
                 // have fewer ready libp2p peers than the target, as OCaml's
                 // helper looks for peers only below its low-water mark, and
-                // for a random id, so that each finds other peers.
+                // for a random id, so that each finds other peers. In the
+                // first two minutes they come every 5 s, so that a starting
+                // node has peers to sync from soon.
                 //
                 // OCaml: <https://github.com/MinaProtocol/mina/blob/8250f62a9bb6450f6c9fdc9a3af72da62c2f5e39/src/app/libp2p_helper/src/libp2p_helper/config_msg.go#L145-L171>
                 let first = !discovery_state.has_bootstrapped;
-                if discovery_state.status.can_bootstrap(time, timeouts)
-                    && (first || self.wants_more_libp2p_peers())
+                let wants_more = self.wants_more_libp2p_peers();
+                if discovery_state.can_bootstrap(time, timeouts, wants_more)
+                    && (first || wants_more)
                 {
                     let key = if first {
                         self.my_id()

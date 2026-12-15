@@ -10,7 +10,7 @@ use mina_snark::{
         SnarkBlockVerifyAction, SnarkBlockVerifyError, SnarkBlockVerifyId, VerifiableBlockWithHash,
     },
     block_verify_effectful::SnarkBlockVerifyService,
-    BlockVerifier, SnarkAction, TransactionVerifier, VerifierSRS,
+    BlockVerifier, LazyVerifierSRS, SnarkAction, TransactionVerifier,
 };
 use redux::Timestamp;
 
@@ -42,7 +42,7 @@ impl SnarkBlockVerifyService for TestService {
         &mut self,
         req_id: SnarkBlockVerifyId,
         _: BlockVerifier,
-        _: Arc<VerifierSRS>,
+        _: LazyVerifierSRS,
         block: VerifiableBlockWithHash,
     ) {
         self.verify_requests.push_back((req_id, block));
@@ -119,9 +119,9 @@ fn store() -> TestStore {
         ledger: crate::config::LedgerConfig {},
         snark: crate::config::SnarkConfig {
             block_verifier_index: BlockVerifier::make(),
-            block_verifier_srs: mina_snark::get_srs(),
+            block_verifier_srs: mina_snark::get_srs().into(),
             work_verifier_index: TransactionVerifier::make(),
-            work_verifier_srs: mina_snark::get_srs(),
+            work_verifier_srs: mina_snark::get_srs().into(),
         },
         p2p: crate::config::P2pConfig {
             libp2p_port: None,

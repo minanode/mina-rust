@@ -93,9 +93,9 @@ fn state(restore: bool) -> State {
         ledger: crate::config::LedgerConfig {},
         snark: crate::config::SnarkConfig {
             block_verifier_index: BlockVerifier::make(),
-            block_verifier_srs: mina_snark::get_srs(),
+            block_verifier_srs: mina_snark::get_srs().into(),
             work_verifier_index: TransactionVerifier::make(),
-            work_verifier_srs: mina_snark::get_srs(),
+            work_verifier_srs: mina_snark::get_srs().into(),
         },
         p2p: crate::config::P2pConfig {
             libp2p_port: None,

@@ -17,7 +17,7 @@ use mina_node::{
     snark::{
         block_verify::{SnarkBlockVerifyError, SnarkBlockVerifyId, VerifiableBlockWithHash},
         work_verify::{SnarkWorkVerifyError, SnarkWorkVerifyId},
-        BlockVerifier, SnarkEvent, TransactionVerifier, VerifierSRS,
+        BlockVerifier, LazyVerifierSRS, SnarkEvent, TransactionVerifier,
     },
 };
 use rand::prelude::*;
@@ -101,7 +101,7 @@ impl VerifyQueue {
 pub struct SnarkBlockVerifyArgs {
     pub req_id: SnarkBlockVerifyId,
     pub verifier_index: BlockVerifier,
-    pub verifier_srs: Arc<VerifierSRS>,
+    pub verifier_srs: LazyVerifierSRS,
     pub block: VerifiableBlockWithHash,
 }
 
@@ -171,7 +171,7 @@ impl mina_node::service::SnarkBlockVerifyService for NodeService {
         &mut self,
         req_id: SnarkBlockVerifyId,
         verifier_index: BlockVerifier,
-        verifier_srs: Arc<VerifierSRS>,
+        verifier_srs: LazyVerifierSRS,
         block: VerifiableBlockWithHash,
     ) {
         if self.replayer.is_some() {
@@ -192,7 +192,7 @@ impl mina_node::service::SnarkWorkVerifyService for NodeService {
         &mut self,
         req_id: SnarkWorkVerifyId,
         verifier_index: TransactionVerifier,
-        verifier_srs: Arc<VerifierSRS>,
+        verifier_srs: LazyVerifierSRS,
         work: Vec<Snark>,
     ) {
         if self.replayer.is_some() {

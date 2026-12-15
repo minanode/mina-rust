@@ -7,8 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Block producer**: the node now saves the verified confirmation count at
+  depth `k`, even when it catches up several blocks at once. The dashboard
+  adds “when last seen” to counts it can no longer verify
+  ([#75](https://github.com/minanode/mina-rust/pull/75))
+
+## [0.24.0] - 2026-12-15
+
+0.24.0 syncs a new node faster, native and in the browser. The web node asks for
+1 GiB of memory at the start, to make a crash during a sync less likely. The
+faster sync makes the same checks on ledgers and proofs as before. See [the
+release notes](docs/release/0.24.0.md).
+
 ### Added
 
+- **CLI**: `mina node --sync-requests-per-peer N`, or
+  `MINA_SYNC_REQUESTS_PER_PEER`, sets how many ledger requests a syncing node
+  keeps open with each libp2p peer, 1 to 40. The default is 16 for OCaml peers
+  and at most 4 for others. At 1 the node asks each peer for one thing at a time
+  ([#76](https://github.com/minanode/mina-rust/pull/76))
 - **API**: each peer in `/state/peers` and the operator `/status` has
   `agent_version`, the agent version from its libp2p Identify message, cut to
   128 bytes ([#74](https://github.com/minanode/mina-rust/pull/74))
@@ -23,6 +42,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Web node**: a new browser node syncs in about half the time on a fast
+  connection. It connects sooner, fetches the staged ledger and blocks while the
+  ledgers sync, and checks the last blocks' proofs early
+  ([#77](https://github.com/minanode/mina-rust/pull/77))
+- **Node**: a new node syncs mainnet from the network in a quarter of the time or
+  less on a fast connection. It asks each OCaml peer for up to 16 ledger parts
+  at once, fetches the staged ledger and the next blocks early, and hashes
+  ledgers faster. The checks on ledgers and proofs are the same
+  ([#76](https://github.com/minanode/mina-rust/pull/76),
+  [#79](https://github.com/minanode/mina-rust/pull/79))
+- **Node**: a native node's shared thread pool uses every CPU. It left one free
+  before. A node that catches up on several blocks checks the last blocks'
+  proofs early ([#76](https://github.com/minanode/mina-rust/pull/76),
+  [#77](https://github.com/minanode/mina-rust/pull/77))
+- **P2P**: for two minutes after its first peer lookup, a node short of peers
+  starts another 5 s after the last one ends, whatever
+  `KADEMLIA_BOOTSTRAP_TIMEOUT` and `KADEMLIA_INITIAL_BOOTSTRAP_TIMEOUT` say. It
+  may dial up to 8 new peers at a time
+  ([#76](https://github.com/minanode/mina-rust/pull/76))
 - **P2P**: the node sends `mina-rust/<version>` as its libp2p identify agent
   version, in place of `mina`, so a peer can tell which client and release it
   talks to ([#73](https://github.com/minanode/mina-rust/pull/73))
@@ -33,10 +71,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Block producer**: the node now saves the verified confirmation count at
-  depth `k`, even when it catches up several blocks at once. The dashboard
-  adds “when last seen” to counts it can no longer verify
-  ([#75](https://github.com/minanode/mina-rust/pull/75))
+- **Web node**: a sync could stop with "memory access out of bounds" when the
+  node's memory grew while its threads ran, probably because of a race in
+  Chrome. The node now asks for 1 GiB before it starts them
+  ([#78](https://github.com/minanode/mina-rust/pull/78))
+- **API**: `/stats/sync/progress` gives the stage `Idle`, and each ledger as
+  `waiting`, until a node's first sync starts. It gave `Synced` and `done`
+  ([#77](https://github.com/minanode/mina-rust/pull/77))
 
 ## [0.23.1] - 2026-12-01
 

@@ -1,4 +1,4 @@
-use ark_ff::{BigInteger256, Field};
+use ark_ff::{BigInteger256, Field, Zero};
 use mina_curves::pasta::Fp;
 
 use crate::{PlonkSpongeConstantsKimchi, Sponge, SpongeParamsForField};
@@ -53,9 +53,18 @@ impl Item {
     }
 }
 
+const INLINE_FIELDS: usize = 16;
+const INLINE_PACKED: usize = 4;
+
 pub struct Inputs {
-    fields: Vec<Fp>,
-    packeds: Vec<Item>,
+    fields_inline: [Fp; INLINE_FIELDS],
+    fields_len: usize,
+    fields_overflow: Vec<Fp>,
+    packed_inline: [Fp; INLINE_PACKED],
+    packed_len: usize,
+    packed_overflow: Vec<Fp>,
+    current: [u64; 4],
+    nbits: u32,
 }
 
 impl Default for Inputs {
@@ -66,112 +75,189 @@ impl Default for Inputs {
 
 impl core::fmt::Debug for Inputs {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let nfields = self.fields_len + self.fields_overflow.len();
+        let npacked = self.packed_len + self.packed_overflow.len() + usize::from(self.nbits > 0);
         f.debug_struct("Inputs")
-            .field(&format!("fields[{:?}]", self.fields.len()), &self.fields)
-            .field(&format!("packeds[{:?}]", self.packeds.len()), &self.packeds)
+            .field("fields_len", &nfields)
+            .field("packed_fields_len", &npacked)
             .finish()
     }
 }
 
-#[allow(clippy::needless_range_loop)]
-fn shl(bigint: &mut [u64; 4], mut n: u32) {
-    if n >= 64 * 4 {
-        *bigint = [0, 0, 0, 0];
-        return;
-    }
-    while n >= 64 {
-        let mut t = 0;
-        for i in 0..4 {
-            core::mem::swap(&mut t, &mut bigint[i]);
-        }
-        n -= 64;
-    }
-    if n > 0 {
-        let mut t = 0;
-        for i in 0..4 {
-            let a = &mut bigint[i];
-            let t2 = *a >> (64 - n);
-            *a <<= n;
-            *a |= t;
-            t = t2;
-        }
+#[inline(always)]
+fn shl_le64(bigint: &mut [u64; 4], n: u32) {
+    if n == 64 {
+        bigint[3] = bigint[2];
+        bigint[2] = bigint[1];
+        bigint[1] = bigint[0];
+        bigint[0] = 0;
+    } else if n > 0 {
+        let shift = 64 - n;
+        bigint[3] = (bigint[3] << n) | (bigint[2] >> shift);
+        bigint[2] = (bigint[2] << n) | (bigint[1] >> shift);
+        bigint[1] = (bigint[1] << n) | (bigint[0] >> shift);
+        bigint[0] <<= n;
     }
 }
 
 impl Inputs {
+    #[inline]
     pub fn new() -> Self {
         Self {
-            fields: Vec::with_capacity(256),
-            packeds: Vec::with_capacity(256),
+            fields_inline: [Fp::zero(); INLINE_FIELDS],
+            fields_len: 0,
+            fields_overflow: Vec::new(),
+            packed_inline: [Fp::zero(); INLINE_PACKED],
+            packed_len: 0,
+            packed_overflow: Vec::new(),
+            current: [0, 0, 0, 0],
+            nbits: 0,
         }
     }
 
+    #[inline(always)]
+    fn push_packed_field(&mut self, fp: Fp) {
+        if self.packed_len < INLINE_PACKED {
+            self.packed_inline[self.packed_len] = fp;
+            self.packed_len += 1;
+        } else {
+            self.packed_overflow.push(fp);
+        }
+    }
+
+    #[inline(always)]
+    fn append_packed(&mut self, item: u64, item_nbits: u32) {
+        self.nbits += item_nbits;
+        if self.nbits < 255 {
+            shl_le64(&mut self.current, item_nbits);
+            // Bitwise OR because the low `item_nbits` bits were just shifted to zero.
+            self.current[0] |= item;
+        } else {
+            let fp: Fp = BigInteger256::new(self.current).into(); // Never fails (< 2^254)
+            self.push_packed_field(fp);
+            self.current = [item, 0, 0, 0];
+            self.nbits = item_nbits;
+        }
+    }
+
+    #[inline(always)]
     pub fn append_bool(&mut self, value: bool) {
-        self.packeds.push(Item::Bool(value));
+        self.append_packed(value as u64, 1);
     }
 
+    #[inline(always)]
     pub fn append_u2(&mut self, value: u8) {
-        self.packeds.push(Item::U2(value));
+        self.append_packed(value as u64, 2);
     }
 
+    #[inline(always)]
     pub fn append_u8(&mut self, value: u8) {
-        self.packeds.push(Item::U8(value));
+        self.append_packed(value as u64, 8);
     }
 
+    #[inline(always)]
     pub fn append_u32(&mut self, value: u32) {
-        self.packeds.push(Item::U32(value));
+        self.append_packed(value as u64, 32);
     }
 
+    #[inline(always)]
     pub fn append_u64(&mut self, value: u64) {
-        self.packeds.push(Item::U64(value));
+        self.append_packed(value, 64);
     }
 
+    #[inline(always)]
     pub fn append_u48(&mut self, value: [u8; 6]) {
-        self.packeds.push(Item::U48(value));
+        let mut bytes = [0u8; 8];
+        bytes[..6].copy_from_slice(&value[..]);
+        self.append_packed(u64::from_le_bytes(bytes), 48);
     }
 
+    #[inline(always)]
     pub fn append_field(&mut self, value: Fp) {
-        self.fields.push(value);
+        if self.fields_len < INLINE_FIELDS {
+            self.fields_inline[self.fields_len] = value;
+            self.fields_len += 1;
+        } else {
+            self.fields_overflow.push(value);
+        }
     }
 
     pub fn append_bytes(&mut self, value: &[u8]) {
         const BITS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
-        self.packeds.reserve(value.len() * 8);
-
-        for byte in value {
-            for bit in BITS {
-                self.append_bool(byte & bit != 0);
+        for &byte in value {
+            if self.nbits <= 246 {
+                self.append_packed(byte.reverse_bits() as u64, 8);
+            } else {
+                for bit in BITS {
+                    self.append_bool(byte & bit != 0);
+                }
             }
         }
     }
 
-    #[allow(clippy::wrong_self_convention)]
-    pub fn to_fields(mut self) -> Vec<Fp> {
-        let mut nbits = 0;
-        let mut current: [u64; 4] = [0, 0, 0, 0];
+    /// Absorbs all fields and packed bits directly into a Kimchi Poseidon
+    /// sponge without allocating an intermediate `Vec<Fp>`.
+    pub fn hash_with_kimchi(mut self, param: &LazyParam) -> Fp {
+        if self.nbits > 0 {
+            let fp: Fp = BigInteger256::new(self.current).into();
+            self.push_packed_field(fp);
+            self.nbits = 0;
+        }
 
-        for (item, item_nbits) in self.packeds.iter().map(|i| (i.as_bigint(), i.nbits())) {
-            nbits += item_nbits;
+        let LazyParam {
+            sponge_state,
+            state,
+            ..
+        } = param;
 
-            if nbits < 255 {
-                shl(&mut current, item_nbits);
+        let mut sponge = Sponge {
+            sponge_state: sponge_state.clone(),
+            state: *state,
+            ..Sponge::<Fp, PlonkSpongeConstantsKimchi>::default()
+        };
 
-                // Addition, but we use 'bitwise or' because we know bits of
-                // `current` are zero (we just shift-left them)
-                current[0] |= item;
-            } else {
-                self.fields.push(BigInteger256::new(current).into()); // Never fail
-                current = [item, 0, 0, 0];
-                nbits = item_nbits;
+        let total = self.fields_len
+            + self.fields_overflow.len()
+            + self.packed_len
+            + self.packed_overflow.len();
+        if total == 0 {
+            sponge.absorb(&[]);
+        } else {
+            if self.fields_len > 0 {
+                sponge.absorb(&self.fields_inline[..self.fields_len]);
+            }
+            if !self.fields_overflow.is_empty() {
+                sponge.absorb(&self.fields_overflow);
+            }
+            if self.packed_len > 0 {
+                sponge.absorb(&self.packed_inline[..self.packed_len]);
+            }
+            if !self.packed_overflow.is_empty() {
+                sponge.absorb(&self.packed_overflow);
             }
         }
+        sponge.squeeze()
+    }
 
-        if nbits > 0 {
-            self.fields.push(BigInteger256::new(current).into()); // Never fail
+    #[allow(clippy::wrong_self_convention)]
+    pub fn to_fields(mut self) -> Vec<Fp> {
+        if self.nbits > 0 {
+            let fp: Fp = BigInteger256::new(self.current).into();
+            self.push_packed_field(fp);
+            self.nbits = 0;
         }
 
-        self.fields
+        let total = self.fields_len
+            + self.fields_overflow.len()
+            + self.packed_len
+            + self.packed_overflow.len();
+        let mut fields = Vec::with_capacity(total);
+        fields.extend_from_slice(&self.fields_inline[..self.fields_len]);
+        fields.extend_from_slice(&self.fields_overflow);
+        fields.extend_from_slice(&self.packed_inline[..self.packed_len]);
+        fields.extend_from_slice(&self.packed_overflow);
+        fields
     }
 }
 
@@ -220,6 +306,22 @@ pub fn hash_with_kimchi(param: &LazyParam, fields: &[Fp]) -> Fp {
 
     sponge.absorb(fields);
     sponge.squeeze()
+}
+
+/// Fast path for hashing two field elements with a domain `LazyParam` (such as
+/// Merkle tree inner nodes). Every `LazyParam` ends in `SpongeState::Squeezed`,
+/// so absorbing `[a, b]` and squeezing is one direct Poseidon permutation.
+#[inline]
+pub fn hash_two_with_kimchi(param: &LazyParam, a: Fp, b: Fp) -> Fp {
+    debug_assert!(matches!(
+        param.sponge_state,
+        crate::SpongeState::Squeezed(_)
+    ));
+    let mut state = param.state;
+    state[0] += a;
+    state[1] += b;
+    crate::poseidon_block_cipher::<Fp, PlonkSpongeConstantsKimchi>(crate::fp::params(), &mut state);
+    state[0]
 }
 
 pub fn hash_fields<F: Field + SpongeParamsForField<F>>(fields: &[F]) -> F {
@@ -570,5 +672,111 @@ pub mod legacy {
             {MINA_SIGNATURE_MAINNET, "MinaSignatureMainnet"},
             {MAINNET_ZKAPP_BODY, "MainnetZkappBody"}
         );
+    }
+}
+
+#[cfg(test)]
+mod inputs_tests {
+    use super::*;
+
+    fn reference_to_fields(fields: &[Fp], items: &[Item]) -> Vec<Fp> {
+        let mut out = fields.to_vec();
+        let mut nbits = 0u32;
+        let mut current = [0u64; 4];
+        for item in items {
+            let val = item.as_bigint();
+            let w = item.nbits();
+            nbits += w;
+            if nbits < 255 {
+                shl_le64(&mut current, w);
+                current[0] |= val;
+            } else {
+                out.push(BigInteger256::new(current).into());
+                current = [val, 0, 0, 0];
+                nbits = w;
+            }
+        }
+        if nbits > 0 {
+            out.push(BigInteger256::new(current).into());
+        }
+        out
+    }
+
+    #[test]
+    fn online_inputs_matches_reference_across_boundaries_and_overflows() {
+        let param = &params::MINA_ACCOUNT;
+
+        // Empty inputs must match `hash_with_kimchi(param, &[])`.
+        assert_eq!(
+            Inputs::new().hash_with_kimchi(param),
+            hash_with_kimchi(param, &[])
+        );
+
+        // Exercise >16 fields overflow, >4 packed fields overflow, 254/255-bit
+        // packing boundary, and `append_bytes` across byte boundaries.
+        let mut fields = Vec::new();
+        let mut items = Vec::new();
+        let mut inputs = Inputs::new();
+        let mut inputs_for_hash = Inputs::new();
+
+        for i in 0..22u64 {
+            let fp = Fp::from(i * 17 + 3);
+            fields.push(fp);
+            inputs.append_field(fp);
+            inputs_for_hash.append_field(fp);
+        }
+
+        let bytes = [0x01u8, 0x80, 0x5a, 0xa5, 0xff, 0x00, 0x3c, 0xc3];
+        for i in 0..20u64 {
+            let b = i % 2 == 1;
+            let u2 = (i & 3) as u8;
+            let u8v = (i * 13) as u8;
+            let u32v = (i as u32).wrapping_mul(0x9e37_79b9);
+            let u48v = [(i as u8), (i.wrapping_add(1) as u8), 0xaa, 0x55, 0x11, 0xee];
+            let u64v = i.wrapping_mul(0xdead_beef_cafe_babe);
+
+            items.push(Item::Bool(b));
+            items.push(Item::U2(u2));
+            items.push(Item::U8(u8v));
+            items.push(Item::U32(u32v));
+            items.push(Item::U48(u48v));
+            items.push(Item::U64(u64v));
+            for &byte in &bytes {
+                for bit in [1u8, 2, 4, 8, 16, 32, 64, 128] {
+                    items.push(Item::Bool(byte & bit != 0));
+                }
+            }
+
+            for inp in [&mut inputs, &mut inputs_for_hash] {
+                inp.append_bool(b);
+                inp.append_u2(u2);
+                inp.append_u8(u8v);
+                inp.append_u32(u32v);
+                inp.append_u48(u48v);
+                inp.append_u64(u64v);
+                inp.append_bytes(&bytes);
+            }
+        }
+
+        let expected = reference_to_fields(&fields, &items);
+        let actual = inputs.to_fields();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            inputs_for_hash.hash_with_kimchi(param),
+            hash_with_kimchi(param, &expected)
+        );
+    }
+
+    #[test]
+    fn hash_two_with_kimchi_matches_general_sponge() {
+        let a = Fp::from(0x1234_5678_9abc_def0u64);
+        let b = Fp::from(0xfedc_ba98_7654_3210u64);
+        for height in 0..36 {
+            let param = params::get_merkle_param_for_height(height);
+            assert_eq!(
+                hash_two_with_kimchi(param, a, b),
+                hash_with_kimchi(param, &[a, b])
+            );
+        }
     }
 }

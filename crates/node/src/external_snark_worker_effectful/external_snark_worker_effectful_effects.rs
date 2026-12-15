@@ -11,7 +11,7 @@ pub fn external_snark_worker_effectful_effects<S: crate::Service>(
         ExternalSnarkWorkerEffectfulAction::Start { public_key, fee } => {
             let work_verify = &store.state().snark.work_verify;
             let work_verifier = work_verify.verifier_index.clone();
-            let verifier_srs = work_verify.verifier_srs.clone();
+            let verifier_srs = work_verify.verifier_srs.to_arc();
             if let Err(err) = store
                 .service
                 .start(public_key, fee, work_verifier, verifier_srs)

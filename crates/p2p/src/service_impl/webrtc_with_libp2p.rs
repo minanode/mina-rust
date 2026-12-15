@@ -92,8 +92,9 @@ impl<T: P2pServiceWebrtcWithLibp2p> P2pConnectionService for T {
 
     fn outgoing_init(&mut self, opts: P2pConnectionOutgoingInitOpts) {
         match opts {
-            P2pConnectionOutgoingInitOpts::WebRTC { peer_id, .. } => {
-                P2pServiceWebrtc::outgoing_init(self, peer_id);
+            P2pConnectionOutgoingInitOpts::WebRTC { peer_id, signaling } => {
+                let to_relay = signaling.can_connect_directly();
+                P2pServiceWebrtc::outgoing_init(self, peer_id, to_relay);
             }
             #[cfg(not(feature = "p2p-libp2p"))]
             P2pConnectionOutgoingInitOpts::LibP2P(_) => {}

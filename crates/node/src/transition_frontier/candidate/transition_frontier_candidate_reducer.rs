@@ -218,7 +218,7 @@ impl TransitionFrontierCandidatesState {
                             .best_tip
                             .as_ref()
                             .is_some_and(|b| b.hash() == candidate.block.hash()),
-                        available: peer.channels.rpc.can_send_request()
+                        available: peer.channels.can_send_rpc(&P2pRpcRequest::BestTipWithProof)
                             && p2p.is_best_tip_request_within_budget(peer_id, time),
                         best_tip_request_pending: matches!(
                             peer.channels.rpc.pending_local_rpc(),

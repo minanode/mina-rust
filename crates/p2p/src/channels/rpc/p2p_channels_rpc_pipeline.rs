@@ -25,7 +25,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    P2pChannelsRpcState, P2pRpcId, P2pRpcRequest, MAX_P2P_RPC_REMOTE_CONCURRENT_REQUESTS,
+    P2pChannelsRpcState, P2pRpcId, P2pRpcRequest, MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS,
+    MAX_P2P_RPC_OCAML_PIPELINE_REQUESTS, MAX_P2P_RPC_REMOTE_CONCURRENT_REQUESTS,
     MAX_P2P_RPC_WEBRTC_CONCURRENT_REQUESTS,
 };
 
@@ -46,10 +47,15 @@ pub fn peer_rpc_limit(advertised: Option<u16>) -> usize {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct P2pRpcPipeline {
-    /// Whether the peer takes pipelined requests: a WebRTC peer.
+    /// Whether the peer takes pipelined requests (WebRTC: ledger queries and
+    /// blocks; libp2p: ledger queries only).
     pub enabled: bool,
+    /// Whether this peer speaks libp2p rather than WebRTC.
+    #[serde(default)]
+    pub is_libp2p: bool,
     /// The most requests the peer takes at once, the slot's included:
-    /// [`peer_rpc_limit`] of what it advertised when it connected.
+    /// [`peer_rpc_limit`] of what it advertised when it connected, capped at
+    /// [`MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS`] for libp2p peers.
     #[serde(default = "default_peer_limit")]
     pub peer_limit: usize,
     /// Unanswered, oldest first.
@@ -79,6 +85,7 @@ impl Default for P2pRpcPipeline {
     fn default() -> Self {
         Self {
             enabled: false,
+            is_libp2p: false,
             peer_limit: default_peer_limit(),
             requests: Vec::new(),
             responded: None,
@@ -88,16 +95,51 @@ impl Default for P2pRpcPipeline {
 
 impl P2pRpcPipeline {
     /// `peer_limit`: [`peer_rpc_limit`] of what the peer advertised.
+    /// libp2p peers pipeline `LedgerQuery` RPCs up to
+    /// [`MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS`].
     pub fn for_peer(is_libp2p: bool, peer_limit: usize) -> Self {
+        let peer_limit = if is_libp2p {
+            peer_limit.min(MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS)
+        } else {
+            peer_limit
+        };
         Self {
-            enabled: !is_libp2p,
+            enabled: true,
+            is_libp2p,
             peer_limit,
             ..Default::default()
         }
     }
 
-    /// The requests that may be pipelined: the sync's ledger queries and
-    /// blocks, which it tracks per request id.
+    /// Identifies OCaml peers by their libp2p Identify agent string. Peer-supplied
+    /// agent strings are untrusted, but this only raises outbound `LedgerQuery`
+    /// pipeline depth and never relaxes validation or inbound limits.
+    pub fn is_ocaml_agent(agent_version: Option<&str>) -> bool {
+        agent_version.is_some_and(|agent| agent.contains("codaprotocol/coda"))
+    }
+
+    pub fn set_ocaml_peer(&mut self) {
+        if self.is_libp2p {
+            self.peer_limit = MAX_P2P_RPC_OCAML_PIPELINE_REQUESTS;
+        }
+    }
+
+    /// Lowers a libp2p peer's limit to our own
+    /// ([`crate::P2pLimits::sync_requests_per_peer`]). At 1 only the slot is
+    /// left, one request at a time.
+    pub fn cap_libp2p(&mut self, max: crate::Limit<usize>) {
+        if let (true, crate::Limit::Some(max)) = (self.is_libp2p, max) {
+            self.peer_limit = self.peer_limit.min(max.max(1));
+        }
+    }
+
+    pub fn is_ocaml_pipeline(&self) -> bool {
+        self.is_libp2p && self.peer_limit > MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS
+    }
+
+    /// The requests that may be pipelined on WebRTC (and timed for sync peer
+    /// ranking): the sync's ledger queries and blocks, which it tracks per
+    /// request id.
     pub fn takes(request: &P2pRpcRequest) -> bool {
         matches!(
             request,
@@ -105,11 +147,28 @@ impl P2pRpcPipeline {
         )
     }
 
+    /// Whether `request` may be pipelined on this peer. Verified OCaml libp2p
+    /// peers multiplex `LedgerQuery` and `Block` RPCs over the same stream;
+    /// other libp2p peers pipeline `LedgerQuery` only.
+    pub fn takes_request(&self, request: &P2pRpcRequest) -> bool {
+        if self.is_libp2p {
+            matches!(request, P2pRpcRequest::LedgerQuery(..))
+                || (self.is_ocaml_pipeline() && matches!(request, P2pRpcRequest::Block(..)))
+        } else {
+            Self::takes(request)
+        }
+    }
+
     /// Whether one more request may go to the pipeline now, beside the
     /// slot's state `slot`. A free slot takes the request itself.
     pub fn has_room(&self, slot: &P2pChannelsRpcState) -> bool {
+        let Some((_, slot_req)) = slot.unanswered_local_rpc() else {
+            return false;
+        };
         self.enabled
-            && slot.unanswered_local_rpc().is_some()
+            && (!self.is_libp2p
+                || matches!(slot_req, P2pRpcRequest::LedgerQuery(..))
+                || (self.is_ocaml_pipeline() && matches!(slot_req, P2pRpcRequest::Block(..))))
             && self.requests.len() + 1 < self.peer_limit
     }
 
@@ -206,11 +265,14 @@ mod tests {
         assert!(!P2pRpcPipeline::takes(&P2pRpcRequest::BestTipWithProof));
     }
 
-    /// A free slot takes the request itself; libp2p peers never pipeline.
+    /// A free slot takes the request itself; libp2p peers pipeline
+    /// `LedgerQuery` up to `MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS`, and never
+    /// pipeline behind a non-`LedgerQuery` request or for `Block`.
     #[test]
     fn the_pipeline_is_only_behind_a_taken_slot_of_a_webrtc_peer() {
         let free = slot(P2pRpcLocalState::WaitingForRequest { time: at(0) });
         assert!(!P2pRpcPipeline::for_peer(false, 5).has_room(&free));
+        assert!(!P2pRpcPipeline::for_peer(true, 5).has_room(&free));
         let taken = slot(P2pRpcLocalState::TimedOut {
             time: at(5),
             sent: at(1),
@@ -218,7 +280,21 @@ mod tests {
             request: Box::new(query()),
         });
         assert!(P2pRpcPipeline::for_peer(false, 5).has_room(&taken));
-        assert!(!P2pRpcPipeline::for_peer(true, 5).has_room(&taken));
+        let libp2p = P2pRpcPipeline::for_peer(true, 5);
+        assert_eq!(libp2p.peer_limit, MAX_P2P_RPC_LIBP2P_PIPELINE_REQUESTS);
+        assert!(libp2p.has_room(&taken));
+        assert!(libp2p.takes_request(&query()));
+        assert!(!libp2p.takes_request(&P2pRpcRequest::Block(
+            mina_p2p_messages::v2::StateHash::zero()
+        )));
+        let taken_block = slot(P2pRpcLocalState::Requested {
+            time: at(1),
+            id: 0,
+            request: Box::new(P2pRpcRequest::Block(
+                mina_p2p_messages::v2::StateHash::zero(),
+            )),
+        });
+        assert!(!libp2p.has_room(&taken_block));
     }
 
     /// A peer that advertised a deeper limit gets that many, up to what we

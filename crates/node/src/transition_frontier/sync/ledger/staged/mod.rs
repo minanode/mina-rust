@@ -11,7 +11,9 @@ mod transition_frontier_sync_ledger_staged_reducer;
 mod transition_frontier_sync_ledger_staged_service;
 pub use transition_frontier_sync_ledger_staged_service::*;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use rayon::prelude::*;
 
 use ledger::{
     scan_state::{
@@ -55,6 +57,9 @@ pub struct StagedLedgerAuxAndPendingCoinbasesValid {
     /// Its Merkle root is computed, as the conversion to the wire type needs.
     pub pending_coinbase: PendingCoinbase,
     pub needed_blocks: List<v2::MinaStateProtocolStateValueStableV2>,
+    /// Cached Poseidon hashes of `needed_blocks`, computed once in parallel and
+    /// reused across validation, reconstruction, and frontier state adoption.
+    pub needed_block_hashes: OnceLock<Vec<Fp>>,
 }
 
 impl StagedLedgerAuxAndPendingCoinbasesValid {
@@ -83,8 +88,31 @@ impl StagedLedgerAuxAndPendingCoinbasesValid {
             staged_ledger_hash: parts.staged_ledger_hash.clone(),
             pending_coinbase,
             needed_blocks: parts.needed_blocks.clone(),
+            needed_block_hashes: OnceLock::new(),
         };
         Ok((parts, (&hash).into()))
+    }
+
+    /// Computes and caches the field hash of every protocol state in
+    /// `needed_blocks` in parallel so validation, reconstruction, and frontier
+    /// adoption do not re-hash the same ~800 states three times serially.
+    pub fn needed_block_hashes(&self) -> Result<&[Fp], InvalidBigInt> {
+        if let Some(cached) = self.needed_block_hashes.get() {
+            return Ok(cached.as_slice());
+        }
+        let blocks: Vec<_> = self.needed_blocks.iter().collect();
+        let hashed = if blocks.len() >= 2 && mina_core::thread::is_rayon_pool_ready() {
+            blocks
+                .par_iter()
+                .map(|state| state.try_hash()?.to_field())
+                .collect::<Result<Vec<Fp>, InvalidBigInt>>()?
+        } else {
+            blocks
+                .iter()
+                .map(|state| state.try_hash()?.to_field())
+                .collect::<Result<Vec<Fp>, InvalidBigInt>>()?
+        };
+        Ok(self.needed_block_hashes.get_or_init(|| hashed).as_slice())
     }
 
     /// How many pieces a peer streams them in, as
@@ -98,14 +126,8 @@ impl StagedLedgerAuxAndPendingCoinbasesValid {
     ///
     /// OCaml: <https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/lib/transaction_snark_scan_state/transaction_snark_scan_state.ml#L1506-L1533>
     pub fn has_required_protocol_states(&self) -> bool {
-        let received = self
-            .needed_blocks
-            .iter()
-            .map(|state| state.try_hash()?.to_field())
-            .collect::<Result<Vec<Fp>, InvalidBigInt>>();
-        received.is_ok_and(|received| {
-            holds_exactly(&self.scan_state.required_state_hashes(), &received)
-        })
+        self.needed_block_hashes()
+            .is_ok_and(|received| holds_exactly(&self.scan_state.required_state_hashes(), received))
     }
 
     pub fn total_pieces_to_transfer(&self) -> u64 {
@@ -582,5 +604,49 @@ mod tests {
                 sent.has_required_protocol_states()
             );
         }
+    }
+
+    #[test]
+    fn needed_block_hashes_succeeds_with_rayon_pool_disabled() {
+        use mina_p2p_messages::binprot::BinProtRead;
+
+        struct RestorePool;
+        impl Drop for RestorePool {
+            fn drop(&mut self) {
+                mina_core::thread::set_rayon_pool_ready(true);
+            }
+        }
+        let _guard = RestorePool;
+
+        const GOSSIP: &[u8] = include_bytes!(
+            "../../../../../../web-verifier/tests/fixtures/mainnet-563978.gossipbin"
+        );
+        let block = v2::MinaBlockBlockStableV2::binprot_read(&mut &GOSSIP[9..]).unwrap();
+        let ps = block.header.protocol_state;
+        let expected_fp = ps.try_hash().unwrap().to_field().unwrap();
+
+        let make_valid = || StagedLedgerAuxAndPendingCoinbasesValid {
+            scan_state: ledger::scan_state::scan_state::ScanState::empty(
+                mina_core::constants::constraint_constants(),
+            ),
+            staged_ledger_hash: v2::LedgerHash::zero(),
+            pending_coinbase: ledger::scan_state::pending_coinbase::PendingCoinbase::create(
+                mina_core::constants::constraint_constants().pending_coinbase_depth as usize,
+            ),
+            needed_blocks: vec![ps.clone(), ps.clone(), ps.clone()]
+                .into_iter()
+                .collect(),
+            needed_block_hashes: OnceLock::new(),
+        };
+
+        mina_core::thread::set_rayon_pool_ready(false);
+        let serial = make_valid();
+        let serial_hashes = serial.needed_block_hashes().unwrap().to_vec();
+        assert_eq!(serial_hashes, vec![expected_fp; 3]);
+
+        mina_core::thread::set_rayon_pool_ready(true);
+        let parallel = make_valid();
+        let parallel_hashes = parallel.needed_block_hashes().unwrap().to_vec();
+        assert_eq!(serial_hashes, parallel_hashes);
     }
 }

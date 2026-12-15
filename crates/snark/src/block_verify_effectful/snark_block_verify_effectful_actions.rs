@@ -1,8 +1,6 @@
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 
-use crate::{block_verify::VerifiableBlockWithHash, BlockVerifier, VerifierSRS};
+use crate::{block_verify::VerifiableBlockWithHash, BlockVerifier, LazyVerifierSRS};
 
 use super::SnarkBlockVerifyId;
 
@@ -12,7 +10,7 @@ pub enum SnarkBlockVerifyEffectfulAction {
         req_id: SnarkBlockVerifyId,
         block: VerifiableBlockWithHash,
         verifier_index: BlockVerifier,
-        verifier_srs: Arc<VerifierSRS>,
+        verifier_srs: LazyVerifierSRS,
     },
 }
 
