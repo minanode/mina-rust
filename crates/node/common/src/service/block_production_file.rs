@@ -476,7 +476,23 @@ mod tests {
         let mut matching = BlockProducerStats::default();
         matching.restore(history);
 
-        for mut stats in [sent, matching] {
+        for (mut stats, expected) in [
+            (
+                sent,
+                serde_json::json!({
+                    "status": "Canonical",
+                    "last_observed_confirmations": 15,
+                }),
+            ),
+            (
+                matching,
+                serde_json::json!({
+                    "status": "Discarded",
+                    "discard_reason": "BestTipSuperior",
+                    "matching_block_confirmations": 15,
+                }),
+            ),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let mut file = BlockProductionFile::new(dir.path());
             let mut saved = Vec::new();
@@ -494,16 +510,28 @@ mod tests {
             let mut restored = BlockProducerStats::default();
             restored.restore(file.load().unwrap().unwrap());
             restored.new_best_chain(Timestamp::ZERO, &chain[2..], &[]);
-            assert!(matches!(
-                restored.collect_attempts()[0].status,
-                BlockProductionStatus::Canonical {
-                    last_observed_confirmations: 15
-                } | BlockProductionStatus::Discarded {
-                    matching_block_confirmations: Some(15),
-                    ..
-                }
-            ));
+            let status = restored.collect_attempts().remove(0).status;
+            assert_eq!(serde_json::to_value(status).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn a_reorg_below_the_confirmed_depth_saves_the_lower_count() {
+        let (chain, mut stats) = depth_fixture_with(0, 20, 24);
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = BlockProductionFile::new(dir.path());
+        stats.new_best_chain(Timestamp::ZERO, &chain[..16], &[]);
+        assert!(file.save(&stats).unwrap());
+        // A shorter chain that keeps the block wins.
+        stats.new_best_chain(Timestamp::ZERO, &chain[..15], &[]);
+        assert!(file.save(&stats).unwrap());
+        file.flush();
+        assert!(matches!(
+            file.load().unwrap().unwrap().attempts[0].status,
+            BlockProductionStatus::Canonical {
+                last_observed_confirmations: 14
+            }
+        ));
     }
 
     #[test]

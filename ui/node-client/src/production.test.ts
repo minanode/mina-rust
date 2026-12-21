@@ -120,6 +120,14 @@ test("the applied chain must cover the block and its recorded depth", () => {
     label: "Last seen in chain",
     note: "14 blocks on top",
   });
+  // The node still counts on a chain shorter than k, though its root passed
+  // the block.
+  expect(
+    attemptReport(
+      { ...block, confirmations: 2 },
+      { ...ctx, bestTipHeight: 579093 },
+    ).label,
+  ).toBe("Pending");
   // From 15 on top it was confirmed, however long ago.
   expect(attemptReport({ ...block, confirmations: 15 }, ctx)).toMatchObject({
     label: "Confirmed",

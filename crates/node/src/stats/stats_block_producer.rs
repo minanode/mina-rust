@@ -21,8 +21,9 @@ pub const MAX_SAVED_EPOCHS: usize = 16;
 /// <https://docs.minaprotocol.com/mina-protocol/lifecycle-of-a-payment>
 const CONFIRMED_DEPTH: u32 = 15;
 
-/// A higher step than the last is worth a save: confirmed, then depth k. The
-/// depths between are not, as each would be a write for each new best tip.
+/// A change of step is worth a save: confirmed, then depth k, or back below
+/// either in a reorg. The depths between are not, as each would be a write for
+/// each new best tip.
 fn depth_step(depth: u32, k: u32) -> u8 {
     u8::from(depth >= CONFIRMED_DEPTH) + u8::from(depth >= k)
 }
@@ -316,7 +317,7 @@ impl BlockProducerStats {
         let (best_tip, chain) = chain.split_last().unwrap();
         let root_block = chain.first().unwrap_or(best_tip);
         let k = best_tip.constants().k.as_u32();
-        let deeper = |now: u32, before: u32| depth_step(now, k) > depth_step(before, k);
+        let step = |depth: u32| depth_step(depth, k);
         let oldest = retired
             .first()
             .unwrap_or_else(|| root_block.block_with_hash());
@@ -361,10 +362,7 @@ impl BlockProducerStats {
                 {
                     if let Some(b) = observed.or(tip) {
                         let now = (b.hash() == &block.hash).then_some(depth);
-                        history_changed |= match (now, *matching_block_confirmations) {
-                            (Some(now), Some(before)) => deeper(now, before),
-                            (now, before) => now != before,
-                        };
+                        history_changed |= now.map(step) != matching_block_confirmations.map(step);
                         *matching_block_confirmations = now;
                     }
                     return;
@@ -377,7 +375,7 @@ impl BlockProducerStats {
                         history_changed |= match attempt.status {
                             BlockProductionStatus::Canonical {
                                 last_observed_confirmations,
-                            } => deeper(depth, last_observed_confirmations),
+                            } => step(depth) != step(last_observed_confirmations),
                             _ => true,
                         };
                         attempt.status = BlockProductionStatus::Canonical {

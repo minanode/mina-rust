@@ -308,14 +308,16 @@ export function attemptReport(a: Attempt, ctx: ReportContext): AttemptReport {
   let reason: string | null = null;
   let note: string | null = null;
   let interrupted = false;
-  // The chain the node holds starts above the block, so a count short of
-  // confirmed (the node was away) stays as it is: it isn't pending.
+  // The chain the node holds starts above the block, and the count fell
+  // behind the tip (the node was away): it stays as it is, so it isn't pending.
   const lastSeen =
     a.status === "Canonical" &&
     (a.confirmations ?? 0) < CONFIRMATIONS &&
     a.block?.height != null &&
     ctx.rootHeight != null &&
-    a.block.height < ctx.rootHeight;
+    ctx.bestTipHeight != null &&
+    a.block.height < ctx.rootHeight &&
+    ctx.bestTipHeight - a.block.height !== a.confirmations;
   switch (a.status) {
     case "Missed":
       outcome = "missed";
