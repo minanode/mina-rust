@@ -111,9 +111,29 @@ test("the applied chain must cover the block and its recorded depth", () => {
     "290 blocks on top when last seen",
   );
   expect(attemptReport({ ...block, confirmations: 1 }, ctx)).toMatchObject({
-    label: "Pending",
-    note: "1 of 15 blocks on top when last seen",
+    label: "Last seen in chain",
+    note: "1 block on top",
+    outcome: "canonical",
+    sent: true,
   });
+  expect(attemptReport({ ...block, confirmations: 14 }, ctx)).toMatchObject({
+    label: "Last seen in chain",
+    note: "14 blocks on top",
+  });
+  // From 15 on top it was confirmed, however long ago.
+  expect(attemptReport({ ...block, confirmations: 15 }, ctx)).toMatchObject({
+    label: "Confirmed",
+    note: "15 blocks on top when last seen",
+  });
+  // At the root, or while the node has no chain yet, it can still move on.
+  for (const rootHeight of [579091, 1, null]) {
+    expect(
+      attemptReport({ ...block, confirmations: 1 }, { ...ctx, rootHeight }),
+    ).toMatchObject({
+      label: "Pending",
+      note: "1 of 15 blocks on top when last seen",
+    });
+  }
   for (const bounds of [
     { rootHeight: 1, bestTipHeight: 1 },
     { rootHeight: null, bestTipHeight: 579110 },

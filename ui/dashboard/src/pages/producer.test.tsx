@@ -130,6 +130,19 @@ test("producer depths use the attempts' own chain bounds without a status root",
   expect(screen.getByText("12 of 15 blocks on top")).toBeTruthy();
 });
 
+test("a block the node stopped following is not pending", async () => {
+  renderPage({
+    producer: { ...recorded, root_height: 579100, best_tip_height: 579390 },
+  });
+  const slots = await screen.findByRole("heading", { name: "Won slots" });
+  const list = slots.closest("section")!;
+  // Slot 62750's block, 12 deep, is under the root; 62764's, 8 deep, is not.
+  expect(within(list).getAllByText("Last seen in chain")).toHaveLength(1);
+  expect(within(list).getByText("12 blocks on top")).toBeTruthy();
+  expect(within(list).getAllByText("Pending")).toHaveLength(1);
+  expect(within(list).getByText("Confirmed")).toBeTruthy();
+});
+
 test("restored counts are historical while the tip is still genesis", async () => {
   renderPage({
     producer: { ...recorded, root_height: 1, best_tip_height: 1 },

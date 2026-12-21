@@ -1,8 +1,8 @@
 //! The block producer's history in the work directory (F-producer): the
 //! newest attempts and epoch evaluation stats, so that the dashboard's
 //! producer page keeps its history, and the blocks' fate, across a restart.
-//! Saved on status changes, when a canonical block reaches depth k and
-//! when an epoch's evaluation starts. Keeps at most
+//! Saved on status changes, when a block in the chain has 15 blocks on top
+//! and when it has k, and when an epoch's evaluation starts. Keeps at most
 //! [`MAX_SAVED_ATTEMPTS`](mina_node::stats::block_producer::MAX_SAVED_ATTEMPTS)
 //! attempts. Readable by the user only, like the VRF cache: a scheduled
 //! attempt discloses the next won slot.
@@ -255,6 +255,7 @@ mod tests {
     use super::*;
     use mina_core::block::{AppliedBlock, BlockWithHash};
     use mina_node::{
+        block_producer::BlockProducerWonSlotDiscardReason,
         stats::block_producer::{
             BlockProductionAttempt, BlockProductionStatus, EpochStake, ProducedBlock,
         },
@@ -345,6 +346,14 @@ mod tests {
     }
 
     fn depth_fixture(at: usize) -> (Vec<AppliedBlock>, BlockProducerStats) {
+        depth_fixture_with(at, 3, 6)
+    }
+
+    fn depth_fixture_with(
+        at: usize,
+        k: u32,
+        blocks: u32,
+    ) -> (Vec<AppliedBlock>, BlockProducerStats) {
         use mina_p2p_messages::{rpc::GetBestTipV2, rpc_kernel::PayloadBinprotReader, v2};
 
         // Shorten the window on an OCaml block template so the test also
@@ -354,9 +363,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .data;
-        block.header.protocol_state.body.constants.k = 3.into();
+        block.header.protocol_state.body.constants.k = k.into();
         let mut chain = Vec::new();
-        for i in 0..6u32 {
+        for i in 0..blocks {
             let state = &mut block.header.protocol_state;
             let consensus = &mut state.body.consensus_state;
             consensus.blockchain_length = (100 + i).into();
@@ -453,6 +462,62 @@ mod tests {
                 last_observed_confirmations: 3
             }
         ));
+    }
+
+    #[test]
+    fn a_confirmed_block_stays_confirmed_after_a_long_outage() {
+        let (chain, sent) = depth_fixture_with(0, 20, 24);
+        // The same block made by another node with our key is followed too.
+        let mut history = sent.history();
+        history.attempts[0].status = BlockProductionStatus::Discarded {
+            discard_reason: BlockProducerWonSlotDiscardReason::BestTipSuperior,
+            matching_block_confirmations: None,
+        };
+        let mut matching = BlockProducerStats::default();
+        matching.restore(history);
+
+        for mut stats in [sent, matching] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut file = BlockProductionFile::new(dir.path());
+            let mut saved = Vec::new();
+            for tip in 1..=18 {
+                stats.new_best_chain(Timestamp::ZERO, &chain[..=tip], &[]);
+                if file.save(&stats).unwrap() {
+                    saved.push(tip);
+                }
+            }
+            assert_eq!(saved, [1, 15], "no write for each block on top");
+            drop(file);
+
+            // The node was away until the block left the applied chain.
+            let file = BlockProductionFile::new(dir.path());
+            let mut restored = BlockProducerStats::default();
+            restored.restore(file.load().unwrap().unwrap());
+            restored.new_best_chain(Timestamp::ZERO, &chain[2..], &[]);
+            assert!(matches!(
+                restored.collect_attempts()[0].status,
+                BlockProductionStatus::Canonical {
+                    last_observed_confirmations: 15
+                } | BlockProductionStatus::Discarded {
+                    matching_block_confirmations: Some(15),
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_catch_up_over_the_confirmed_depth_saves_once() {
+        let (chain, mut stats) = depth_fixture_with(0, 20, 24);
+        stats.new_best_chain(Timestamp::ZERO, &chain[..10], &[]);
+        let revision = stats.revision();
+        stats.new_best_chain(Timestamp::ZERO, &chain[..18], &[]);
+        assert_ne!(stats.revision(), revision, "from 9 to 17 on top");
+        let revision = stats.revision();
+        stats.new_best_chain(Timestamp::ZERO, &chain[..19], &[]);
+        assert_eq!(stats.revision(), revision);
+        stats.new_best_chain(Timestamp::ZERO, &chain[..21], &[]);
+        assert_ne!(stats.revision(), revision, "depth k");
     }
 
     #[test]

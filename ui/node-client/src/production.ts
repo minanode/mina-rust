@@ -46,7 +46,8 @@ export function slotDurationMs(stats: ProducerStats): number {
  * - `broadcast`: sent, our best tip, nothing built on it yet (or the node
  *   restarted before it saw what became of it)
  * - `canonical`: in the best chain; labelled Confirmed from
- *   `CONFIRMATIONS` blocks on top, Pending below, as included SNARK work is
+ *   `CONFIRMATIONS` blocks on top, Pending below, as included SNARK work is,
+ *   and "Last seen in chain" if the node stopped following it before that
  * - `orphaned`: sent, then another block at its height took its place
  * - `lostTie`: before ours was sent, the best tip beat it in fork choice (a
  *   longer chain, or at equal length a greater VRF output, then state hash)
@@ -307,6 +308,14 @@ export function attemptReport(a: Attempt, ctx: ReportContext): AttemptReport {
   let reason: string | null = null;
   let note: string | null = null;
   let interrupted = false;
+  // The chain the node holds starts above the block, so a count short of
+  // confirmed (the node was away) stays as it is: it isn't pending.
+  const lastSeen =
+    a.status === "Canonical" &&
+    (a.confirmations ?? 0) < CONFIRMATIONS &&
+    a.block?.height != null &&
+    ctx.rootHeight != null &&
+    a.block.height < ctx.rootHeight;
   switch (a.status) {
     case "Missed":
       outcome = "missed";
@@ -317,6 +326,15 @@ export function attemptReport(a: Attempt, ctx: ReportContext): AttemptReport {
       break;
     case "Canonical":
       outcome = "canonical";
+      if (lastSeen) {
+        tone = "neutral";
+        note =
+          a.confirmations === null
+            ? null
+            : `${a.confirmations} ${a.confirmations === 1 ? "block" : "blocks"} on top`;
+        reason = "In the best chain when last seen.";
+        break;
+      }
       // Confirmed is done; fewer blocks on top is still in progress.
       tone =
         a.confirmations !== null && a.confirmations < CONFIRMATIONS
@@ -438,7 +456,9 @@ export function attemptReport(a: Attempt, ctx: ReportContext): AttemptReport {
       outcome === "canonical"
         ? (a.confirmations ?? 0) >= CONFIRMATIONS
           ? "Confirmed"
-          : "Pending"
+          : lastSeen
+            ? "Last seen in chain"
+            : "Pending"
         : LABELS[outcome],
     tone,
     reason,

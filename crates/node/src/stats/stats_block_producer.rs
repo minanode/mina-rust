@@ -16,6 +16,16 @@ const MAX_HISTORY: usize = 2048;
 pub const MAX_SAVED_ATTEMPTS: usize = 512;
 /// Epochs whose evaluation stats are kept across restarts, the newest.
 pub const MAX_SAVED_EPOCHS: usize = 16;
+/// Blocks on top of a block before the dashboard calls it confirmed: Mina's
+/// recommended wait for a payment.
+/// <https://docs.minaprotocol.com/mina-protocol/lifecycle-of-a-payment>
+const CONFIRMED_DEPTH: u32 = 15;
+
+/// A higher step than the last is worth a save: confirmed, then depth k. The
+/// depths between are not, as each would be a write for each new best tip.
+fn depth_step(depth: u32, k: u32) -> u8 {
+    u8::from(depth >= CONFIRMED_DEPTH) + u8::from(depth >= k)
+}
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct BlockProducerStats {
@@ -23,8 +33,8 @@ pub struct BlockProducerStats {
     pub vrf_evaluator: BTreeMap<u32, VrfEvaluatorStats>,
     pub blocks_produced: u64,
     pub blocks_failed: u64,
-    /// Save on status changes, when a canonical block reaches depth k,
-    /// and when an epoch's evaluation starts.
+    /// Save on status changes, when a block in the chain is confirmed and
+    /// when it reaches depth k, and when an epoch's evaluation starts.
     #[serde(default)]
     revision: u64,
     /// Only schedules from a previous run may expire without a producer action.
@@ -306,6 +316,7 @@ impl BlockProducerStats {
         let (best_tip, chain) = chain.split_last().unwrap();
         let root_block = chain.first().unwrap_or(best_tip);
         let k = best_tip.constants().k.as_u32();
+        let deeper = |now: u32, before: u32| depth_step(now, k) > depth_step(before, k);
         let oldest = retired
             .first()
             .unwrap_or_else(|| root_block.block_with_hash());
@@ -350,8 +361,10 @@ impl BlockProducerStats {
                 {
                     if let Some(b) = observed.or(tip) {
                         let now = (b.hash() == &block.hash).then_some(depth);
-                        history_changed |= now.is_some() != matching_block_confirmations.is_some()
-                            || (now == Some(k) && *matching_block_confirmations != now);
+                        history_changed |= match (now, *matching_block_confirmations) {
+                            (Some(now), Some(before)) => deeper(now, before),
+                            (now, before) => now != before,
+                        };
                         *matching_block_confirmations = now;
                     }
                     return;
@@ -364,7 +377,7 @@ impl BlockProducerStats {
                         history_changed |= match attempt.status {
                             BlockProductionStatus::Canonical {
                                 last_observed_confirmations,
-                            } => depth == k && last_observed_confirmations != k,
+                            } => deeper(depth, last_observed_confirmations),
                             _ => true,
                         };
                         attempt.status = BlockProductionStatus::Canonical {
