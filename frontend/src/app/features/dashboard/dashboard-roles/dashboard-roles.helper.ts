@@ -44,6 +44,8 @@ export interface ProducerAttempt {
   last_observed_confirmations?: number;
   orphaned_by?: string;
   discard_reason?: string;
+  /** A block with the discarded attempt's hash is in the best chain. */
+  matching_block_confirmations?: number;
 }
 
 export interface ProducedBlockView {
@@ -146,6 +148,12 @@ export function blockFate(attempt: ProducerAttempt): {
     case 'Orphaned':
       return { fate: 'orphaned: another block took its place', tone: 'warn' };
     case 'Discarded':
+      if (attempt.matching_block_confirmations !== undefined) {
+        return {
+          fate: 'attempt discarded: a block with the same hash is in the chain',
+          tone: 'aware',
+        };
+      }
       return {
         fate: `discarded: ${discardReason(attempt.discard_reason)}`,
         tone: 'warn',

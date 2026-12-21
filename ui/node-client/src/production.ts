@@ -50,6 +50,8 @@ export function slotDurationMs(stats: ProducerStats): number {
  * - `orphaned`: sent, then another block at its height took its place
  * - `lostTie`: before ours was sent, the best tip beat it in fork choice (a
  *   longer chain, or at equal length a greater VRF output, then state hash)
+ * - `matched`: the node dropped its attempt, and a block with the same hash is
+ *   in the best chain (another node with the same key made it)
  * - `missed`: the slot passed without our block (too late, a fork, a failed
  *   proof, or a restart)
  * - `previousRun`: scheduled, or begun, by the run before the node's latest
@@ -64,6 +66,7 @@ export type Outcome =
   | "canonical"
   | "orphaned"
   | "lostTie"
+  | "matched"
   | "missed";
 
 export type StageKey =
@@ -191,6 +194,7 @@ const LABELS: Record<Outcome, string> = {
   canonical: "In the chain",
   orphaned: "Orphaned",
   lostTie: "Lost the tie",
+  matched: "Matching block in chain",
   missed: "Missed",
 };
 
@@ -356,6 +360,14 @@ export function attemptReport(a: Attempt, ctx: ReportContext): AttemptReport {
       note = previousRun ? "Fate unknown after a restart" : "Our best tip";
       break;
     case "Discarded": {
+      if (a.matchingConfirmations !== null) {
+        outcome = "matched";
+        tone = "info";
+        reason =
+          "This attempt was dropped. A block with the same hash is in the chain.";
+        note = "This attempt was dropped";
+        break;
+      }
       const known = a.discardReason ? DISCARD_REASONS[a.discardReason] : null;
       outcome = known?.outcome ?? "missed";
       tone = known?.tone ?? "warn";
@@ -531,6 +543,7 @@ export interface ProductionSummary {
   canonical: number;
   orphaned: number;
   lostTie: number;
+  matched: number;
   missed: number;
   producing: number;
   /** Proof start to end, over the attempts that finished a proof. */
@@ -575,6 +588,7 @@ export function productionSummary(
     canonical: canonical.length,
     orphaned: count("orphaned"),
     lostTie: count("lostTie"),
+    matched: count("matched"),
     missed: count("missed"),
     producing: count("producing"),
     proof: spread(reports.map(r => r.proofMs)),

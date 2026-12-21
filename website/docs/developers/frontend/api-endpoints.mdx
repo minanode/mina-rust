@@ -507,6 +507,8 @@ response:
       status: "Scheduled" | "Canonical" | "Orphaned" | "Discarded" | "Committed",
       discard_reason?: "BestTipStakingLedgerDifferent" | "BestTipGlobalSlotHigher" | "BestTipSuperior",
       last_observed_confirmations?: number,
+      // Discarded: blocks on top of a block with the same hash in the best chain
+      matching_block_confirmations?: number,
       orphaned_by?: string,
 
       // Block details (if produced)

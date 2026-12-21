@@ -57,6 +57,37 @@ test("each recorded attempt has its outcome in words", () => {
   expect(bySlot(62777).reason).toMatch(/#579109/);
 });
 
+test("a dropped attempt whose hash is in the chain is not a lost tie", () => {
+  const raw = structuredClone(recorded) as { attempts: unknown[] };
+  const i = raw.attempts.findIndex(
+    a =>
+      (a as { won_slot: { global_slot: number } }).won_slot.global_slot ===
+      62773,
+  );
+  raw.attempts[i] = {
+    ...(raw.attempts[i] as object),
+    matching_block_confirmations: 0,
+  };
+  const reports = attemptReports(parseProducerStats(raw)!, UPTIME);
+  const r = reports.find(r => r.attempt.wonSlot.globalSlot === 62773)!;
+  expect(r).toMatchObject({
+    outcome: "matched",
+    label: "Matching block in chain",
+    reason:
+      "This attempt was dropped. A block with the same hash is in the chain.",
+    note: "This attempt was dropped",
+    sent: false,
+    ended: true,
+  });
+  expect(productionSummary(reports, [])).toMatchObject({
+    won: 7,
+    produced: 4,
+    lostTie: 2,
+    matched: 1,
+    missed: 0,
+  });
+});
+
 test("the applied chain must cover the block and its recorded depth", () => {
   const attempts = attemptReports(
     { ...stats, rootHeight: 579098, bestTipHeight: 579110 },
@@ -161,6 +192,7 @@ test("the summary counts each outcome once", () => {
     canonical: 3,
     orphaned: 1,
     lostTie: 3,
+    matched: 0,
     missed: 0,
     producing: 0,
     coinbase: 3 * 360_000_000_000,

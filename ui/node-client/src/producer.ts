@@ -44,6 +44,9 @@ export interface Attempt {
   confirmations: number | null;
   orphanedBy: string | null;
   discardReason: string | null;
+  /** Of a discarded attempt: the blocks on top of a block with the same hash
+   * in the best chain; null when there is none, or the node is older. */
+  matchingConfirmations: number | null;
   times: AttemptTimes;
 }
 
@@ -136,6 +139,7 @@ export function parseAttempt(value: unknown): Attempt | null {
     confirmations: num(a.last_observed_confirmations),
     orphanedBy: str(a.orphaned_by),
     discardReason: str(a.discard_reason),
+    matchingConfirmations: num(a.matching_block_confirmations),
     times: attemptTimes(a.times),
   };
 }

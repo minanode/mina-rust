@@ -274,6 +274,11 @@ mina wallet generate --output ~/keys/producer-key`}
             proved, applied and sent, against the 90 s slot.
           </p>
           <p>
+            Matching block in chain means the node dropped its attempt and a
+            block with the same hash is in the chain. Another node with the same
+            producer key made it.
+          </p>
+          <p>
             A summary for the epoch, and since the start, counts the outcomes,
             gives the median and worst proof times and the coinbase earned. It
             also sets the wins found against the wins the key&apos;s stake
