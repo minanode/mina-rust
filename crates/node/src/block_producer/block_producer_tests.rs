@@ -3600,3 +3600,339 @@ fn review_198_stalled_reconciliation_does_not_discard_a_won_slot() {
         ));
     }
 }
+
+/// The producer statistics when a block with our candidate's state hash
+/// reaches the chain from another node sharing our key.
+mod same_hash_stats {
+    use super::*;
+    use crate::stats::block_producer::{BlockProducerStats, BlockProductionStatus};
+
+    const SLOT: u32 = 3;
+
+    struct Twin {
+        genesis: Genesis,
+        now: Timestamp,
+        /// Our candidate, its proof pending.
+        current: BlockProducerCurrentState,
+        /// The other node's block: the same state hash.
+        tip: ArcBlockWithHash,
+        stats: BlockProducerStats,
+    }
+
+    fn applied(block: &ArcBlockWithHash) -> AppliedBlock {
+        AppliedBlock {
+            block: block.clone(),
+            just_emitted_a_proof: false,
+        }
+    }
+
+    /// Our attempt up to the start of its proof, as the effects record it.
+    fn proof_pending() -> Twin {
+        let genesis = genesis();
+        let now = at(genesis.slot_time(SLOT), 5);
+        let won_slot = genesis.won_slot(SLOT);
+        let vrf = v2::ConsensusVrfOutputTruncatedStableV1::from(&*won_slot.vrf_output);
+        let (hash, _) = state_hashes();
+        let height = genesis.block.height() + 1;
+        let mut current = proving(&genesis, now, SLOT);
+        let mut stats = BlockProducerStats::default();
+        {
+            let BlockProducerCurrentState::BlockProvePending {
+                block, block_hash, ..
+            } = &mut current
+            else {
+                unreachable!()
+            };
+            set_consensus(
+                &mut block.protocol_state.body.consensus_state,
+                SLOT,
+                height,
+                &vrf,
+            );
+            *block_hash = hash.clone();
+            stats.scheduled(now, &won_slot);
+            stats.staged_ledger_diff_create_start(now);
+            stats.staged_ledger_diff_create_end(now);
+            stats.produced(now, block_hash, block);
+            stats.proof_create_start(now);
+        }
+        let tip = block_at(&genesis, SLOT, height, &vrf, &hash);
+        Twin {
+            genesis,
+            now,
+            current,
+            tip,
+            stats,
+        }
+    }
+
+    fn status(stats: &BlockProducerStats) -> BlockProductionStatus {
+        stats.collect_attempts().last().unwrap().status.clone()
+    }
+
+    /// The best chain's block at the attempt's height has its hash, with this
+    /// many blocks on top; the attempt itself stays discarded.
+    fn matching(stats: &BlockProducerStats) -> Option<u32> {
+        match status(stats) {
+            BlockProductionStatus::Discarded {
+                discard_reason: BlockProducerWonSlotDiscardReason::BestTipSuperior,
+                matching_block_confirmations,
+            } => matching_block_confirmations,
+            status => panic!("{status:?}"),
+        }
+    }
+
+    /// The identical block is applied and committed while our proof is
+    /// pending: the attempt is dropped, but the slot is not lost.
+    #[test]
+    fn an_identical_block_during_the_proof_is_not_a_failure() {
+        let mut t = proof_pending();
+        let reason = t.current.won_slot_should_discard(&t.tip, t.now).unwrap();
+        assert_eq!(reason, BlockProducerWonSlotDiscardReason::BestTipSuperior);
+
+        t.stats.block_apply_start(t.now, t.tip.hash());
+        t.stats.block_apply_end(t.now, t.tip.hash());
+        let mut chain = vec![applied(&t.genesis.block), applied(&t.tip)];
+        t.stats.new_best_chain(t.now, &chain, &[]);
+        assert!(matches!(
+            status(&t.stats),
+            BlockProductionStatus::ProofCreatePending
+        ));
+        t.stats.discarded(t.now, reason, &chain);
+        assert_eq!(matching(&t.stats), Some(0));
+
+        // Its depth follows the chain, as a produced block's does.
+        let vrf = t.tip.consensus_state().last_vrf_output.clone();
+        let (_, other) = state_hashes();
+        let height = t.tip.height();
+        chain.push(applied(&block_at(
+            &t.genesis,
+            SLOT + 2,
+            height + 1,
+            &vrf,
+            &other,
+        )));
+        t.stats.new_best_chain(t.now, &chain, &[]);
+        assert_eq!(matching(&t.stats), Some(1));
+
+        // A reorg that drops it clears the record, whether the other block at
+        // its height is the best tip or deeper. Each change is saved.
+        let rival = applied(&block_at(&t.genesis, SLOT, height, &vrf, &other));
+        let revision = t.stats.revision();
+        t.stats
+            .new_best_chain(t.now, &[chain[0].clone(), rival], &[]);
+        assert_eq!(matching(&t.stats), None);
+        assert_ne!(t.stats.revision(), revision);
+        t.stats.new_best_chain(t.now, &chain[..2], &[]);
+        assert_eq!(matching(&t.stats), Some(0));
+
+        let attempt = t.stats.collect_attempts().pop().unwrap();
+        assert_eq!(attempt.times.block_apply_start, None, "never injected");
+        assert_eq!(attempt.times.committed, None);
+        assert_eq!((t.stats.blocks_produced, t.stats.blocks_failed), (0, 0));
+    }
+
+    /// Another block beats ours: still a failure, and no matching block.
+    #[test]
+    fn a_block_with_another_hash_is_still_a_failure() {
+        let mut t = proof_pending();
+        let vrf = t.tip.consensus_state().last_vrf_output.clone();
+        let (_, other) = state_hashes();
+        let rival = applied(&block_at(&t.genesis, SLOT, t.tip.height(), &vrf, &other));
+        let chain = [applied(&t.genesis.block), rival];
+        t.stats.new_best_chain(t.now, &chain, &[]);
+        t.stats.discarded(
+            t.now,
+            BlockProducerWonSlotDiscardReason::BestTipSuperior,
+            &chain,
+        );
+        assert_eq!(matching(&t.stats), None);
+        assert_eq!((t.stats.blocks_produced, t.stats.blocks_failed), (0, 1));
+    }
+
+    /// The new field is left out when unset, and reads as unset from a history
+    /// without it. A build from before the field reads an attempt that has it.
+    #[test]
+    fn the_matching_block_field_is_compatible_both_ways() {
+        #[derive(serde::Deserialize)]
+        struct OldAttempt {
+            #[serde(flatten)]
+            status: OldStatus,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "status")]
+        enum OldStatus {
+            Discarded {
+                discard_reason: BlockProducerWonSlotDiscardReason,
+            },
+        }
+
+        let old = serde_json::json!({
+            "status": "Discarded", "discard_reason": "BestTipSuperior"
+        });
+        let status: BlockProductionStatus = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&status).unwrap(), old);
+
+        let mut t = proof_pending();
+        t.stats.discarded(
+            t.now,
+            BlockProducerWonSlotDiscardReason::BestTipSuperior,
+            &[applied(&t.genesis.block), applied(&t.tip)],
+        );
+        let attempt = t.stats.collect_attempts().pop().unwrap();
+        let saved = serde_json::to_string(&attempt).unwrap();
+        assert!(saved.contains(r#""matching_block_confirmations":0"#));
+        let OldStatus::Discarded { discard_reason } =
+            serde_json::from_str::<OldAttempt>(&saved).unwrap().status;
+        assert_eq!(
+            discard_reason,
+            BlockProducerWonSlotDiscardReason::BestTipSuperior
+        );
+    }
+
+    /// The identical block is the sync target when our proof ends, and is
+    /// applied after it: our block can't be injected, as that target has its
+    /// hash, so the apply is not ours.
+    #[test]
+    fn an_identical_block_applied_after_the_proof_is_not_taken_for_ours() {
+        let mut t = proof_pending();
+        t.stats.proof_create_end(t.now);
+        assert!(!t.stats.is_our_just_produced_block(t.tip.hash()));
+        t.stats.block_apply_start(t.now, t.tip.hash());
+        t.stats.block_apply_end(t.now, t.tip.hash());
+        let best_chain = [applied(&t.genesis.block), applied(&t.tip)];
+        t.stats.new_best_chain(t.now, &best_chain, &[]);
+        assert_eq!(t.stats.blocks_produced, 0, "never injected nor sent");
+
+        // Not injected, the producer is still in `Produced`.
+        let BlockProducerCurrentState::BlockProvePending {
+            won_slot, chain, ..
+        } = t.current
+        else {
+            unreachable!()
+        };
+        let produced = BlockProducerCurrentState::Produced {
+            time: t.now,
+            won_slot,
+            chain,
+            block: t.tip.clone(),
+        };
+        let reason = produced.won_slot_should_discard(&t.tip, t.now).unwrap();
+        t.stats.discarded(t.now, reason, &best_chain);
+        assert_eq!(matching(&t.stats), Some(0));
+        assert_eq!((t.stats.blocks_produced, t.stats.blocks_failed), (0, 0));
+    }
+
+    /// A block on top of ours becomes the sync target before ours is
+    /// committed, so both are committed at once. Ours was produced.
+    #[test]
+    fn our_block_committed_below_another_is_produced() {
+        let mut t = proof_pending();
+        t.stats.proof_create_end(t.now);
+        t.stats.injected(t.tip.hash());
+        t.stats.block_apply_start(t.now, t.tip.hash());
+        t.stats.block_apply_end(t.now, t.tip.hash());
+
+        let vrf = t.tip.consensus_state().last_vrf_output.clone();
+        let (_, other) = state_hashes();
+        let child = block_at(&t.genesis, SLOT + 1, t.tip.height() + 1, &vrf, &other);
+        let chain = [&t.genesis.block, &t.tip, &child].map(applied);
+        t.stats.new_best_chain(t.now, &chain, &[]);
+        t.stats.discarded(
+            t.now,
+            BlockProducerWonSlotDiscardReason::BestTipGlobalSlotHigher,
+            &chain,
+        );
+        assert!(matches!(
+            status(&t.stats),
+            BlockProductionStatus::Canonical {
+                last_observed_confirmations: 1
+            }
+        ));
+        assert_eq!((t.stats.blocks_produced, t.stats.blocks_failed), (1, 0));
+    }
+
+    /// Our own block, injected and canonical, with no later win known: the
+    /// next best tip ends the won slot, and the block stays produced.
+    #[test]
+    fn our_canonical_block_stays_produced_without_a_later_win() {
+        for later_wins in [&[][..], &[SLOT + 5][..]] {
+            let t = proof_pending();
+            let mut stats = t.stats;
+            stats.proof_create_end(t.now);
+            stats.injected(t.tip.hash());
+            stats.block_apply_start(t.now, t.tip.hash());
+            stats.block_apply_end(t.now, t.tip.hash());
+            let mut chain = vec![applied(&t.genesis.block), applied(&t.tip)];
+            stats.new_best_chain(t.now, &chain, &[]);
+
+            let wins: Vec<u32> = [SLOT].iter().chain(later_wins).copied().collect();
+            let mut state = node(&t.genesis, t.now, &wins);
+            state.block_producer.as_mut().unwrap().current = BlockProducerCurrentState::Injected {
+                time: t.now,
+                won_slot: t.genesis.won_slot(SLOT),
+                chain: vec![],
+                block: t.tip.clone(),
+            };
+            state.transition_frontier.best_chain = chain.clone();
+            // `BlockInjected` searches at once: a known win replaces
+            // `Injected` before the next tip.
+            let searches = BlockProducerAction::WonSlotSearch.is_enabled(&state, t.now);
+            assert_eq!(searches, !later_wins.is_empty());
+            if searches {
+                let found = reduce_collect(&mut state, t.now, BlockProducerAction::WonSlotSearch);
+                assert_eq!(found.len(), 1);
+                for action in found {
+                    reduce(&mut state, t.now, action);
+                }
+            }
+
+            let later = at(genesis().slot_time(SLOT + 1), 5);
+            let vrf = t.tip.consensus_state().last_vrf_output.clone();
+            let (_, other) = state_hashes();
+            let next = block_at(&t.genesis, SLOT + 1, t.tip.height() + 1, &vrf, &other);
+            chain.push(applied(&next));
+            state.transition_frontier.best_chain = chain.clone();
+            stats.new_best_chain(later, &chain, &[]);
+            assert!(matches!(
+                status(&stats),
+                BlockProductionStatus::Canonical {
+                    last_observed_confirmations: 1
+                }
+            ));
+
+            let discard = reduce_collect(
+                &mut state,
+                later,
+                BlockProducerAction::BestTipUpdate {
+                    best_tip: next.clone(),
+                },
+            )
+            .into_iter()
+            .find_map(|action| match &action {
+                Action::BlockProducer(BlockProducerAction::WonSlotDiscard { reason })
+                    if action.is_enabled(&state, later) =>
+                {
+                    Some(*reason)
+                }
+                _ => None,
+            });
+            if !later_wins.is_empty() {
+                assert_eq!(discard, None);
+                continue;
+            }
+            assert_eq!(
+                discard,
+                Some(BlockProducerWonSlotDiscardReason::BestTipGlobalSlotHigher)
+            );
+            stats.discarded(later, discard.unwrap(), &chain);
+            assert!(matches!(
+                status(&stats),
+                BlockProductionStatus::Canonical {
+                    last_observed_confirmations: 1
+                }
+            ));
+            assert_eq!((stats.blocks_produced, stats.blocks_failed), (1, 0));
+        }
+    }
+}

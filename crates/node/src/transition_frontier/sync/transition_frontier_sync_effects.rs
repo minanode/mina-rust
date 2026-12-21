@@ -64,6 +64,15 @@ impl TransitionFrontierSyncAction {
                 on_success,
                 ..
             } => {
+                // Only the block producer waits for the outcome: the target is
+                // its own block, not a peer's with the same hash. Recorded
+                // before the block's apply can start below.
+                if on_success.is_some() {
+                    if let Some(stats) = store.service.stats() {
+                        stats.block_producer().injected(best_tip.hash());
+                    }
+                }
+
                 // TODO(tizoc): this is currently required because how how complicated the BestTipUpdate reducer is,
                 // once that is simplified this should be handled in separate actions.
                 let prepared_copy = maybe_copy_ledgers_for_sync(

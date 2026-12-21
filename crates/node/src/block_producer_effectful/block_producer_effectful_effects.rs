@@ -202,7 +202,11 @@ pub fn block_producer_effects<S: crate::Service>(
         }
         BlockProducerEffectfulAction::WonSlotDiscard { reason } => {
             if let Some(stats) = store.service.stats() {
-                stats.block_producer().discarded(meta.time(), reason);
+                stats.block_producer().discarded(
+                    meta.time(),
+                    reason,
+                    &store.state.get().transition_frontier.best_chain,
+                );
             }
             store.dispatch(BlockProducerAction::WonSlotSearch);
             store.service.save_block_production();
