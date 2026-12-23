@@ -48,8 +48,9 @@ async fn wait_synced(runner: &mut ClusterRunner<'_>, node: ClusterNodeId) {
 #[derive(Debug, Default, PartialEq)]
 struct Outcomes {
     sent: Vec<v2::StateHash>,
-    /// Dropped for a block with their hash, during the proof and after it.
-    matching: [u64; 2],
+    /// Dropped for a block with their hash: before the proof, during it and
+    /// after it.
+    matching: [u64; 3],
     lost: u64,
 }
 
@@ -71,8 +72,15 @@ fn outcomes(name: &str, stats: &BlockProducerStats) -> Outcomes {
                 matching_block_confirmations: Some(_),
                 ..
             } => {
-                let proved = attempt.times.proof_create_end.is_some();
-                outcomes.matching[usize::from(proved)] += 1;
+                let times = &attempt.times;
+                let stage = if times.proof_create_end.is_some() {
+                    2
+                } else if times.proof_create_start.is_some() {
+                    1
+                } else {
+                    0
+                };
+                outcomes.matching[stage] += 1;
                 false
             }
             Status::Discarded { .. } => {
@@ -249,7 +257,7 @@ async fn a_second_producer_on_one_key_records_matching_blocks() {
         outcomes
     });
     assert!(!first.sent.is_empty());
-    assert_eq!(first.matching, [0, 0]);
-    let [during_proof, after_proof] = second.matching;
+    assert_eq!(first.matching, [0, 0, 0]);
+    let [_, during_proof, after_proof] = second.matching;
     assert!(during_proof > 0 && after_proof > 0);
 }

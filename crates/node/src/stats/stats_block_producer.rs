@@ -342,13 +342,12 @@ impl BlockProducerStats {
                         .map(AppliedBlock::block_with_hash)
                 };
                 let depth = best_tip.height().saturating_sub(block.height).min(k);
+                let tip = (block.height == best_tip.height()).then(|| best_tip.block_with_hash());
                 if let BlockProductionStatus::Discarded {
                     matching_block_confirmations,
                     ..
                 } = &mut attempt.status
                 {
-                    let tip =
-                        (block.height == best_tip.height()).then(|| best_tip.block_with_hash());
                     if let Some(b) = observed.or(tip) {
                         let now = (b.hash() == &block.hash).then_some(depth);
                         history_changed |= now.is_some() != matching_block_confirmations.is_some()
@@ -357,7 +356,10 @@ impl BlockProducerStats {
                     }
                     return;
                 }
-                match observed {
+                // Another block can take our block's place as the best tip.
+                match observed.or(tip) {
+                    // Our block is the tip: nothing on top of it yet.
+                    Some(b) if b.hash() == &block.hash && observed.is_none() => {}
                     Some(b) if b.hash() == &block.hash => {
                         history_changed |= match attempt.status {
                             BlockProductionStatus::Canonical {

@@ -3852,6 +3852,34 @@ mod same_hash_stats {
         assert_eq!((t.stats.blocks_produced, t.stats.blocks_failed), (1, 0));
     }
 
+    /// Our block is sent and is the best tip. A block from a later slot at its
+    /// height wins: ours is replaced at once, not once a block is on top.
+    #[test]
+    fn our_block_replaced_as_the_tip_is_orphaned() {
+        let mut t = proof_pending();
+        t.stats.proof_create_end(t.now);
+        t.stats.injected(t.tip.hash());
+        t.stats.block_apply_start(t.now, t.tip.hash());
+        t.stats.block_apply_end(t.now, t.tip.hash());
+        let ours = [applied(&t.genesis.block), applied(&t.tip)];
+        t.stats.new_best_chain(t.now, &ours, &[]);
+        t.stats.new_best_chain(t.now, &ours, &[]);
+        assert!(matches!(status(&t.stats), BlockProductionStatus::Committed));
+
+        let vrf = t.tip.consensus_state().last_vrf_output.clone();
+        let (_, other) = state_hashes();
+        let rival = block_at(&t.genesis, SLOT + 1, t.tip.height(), &vrf, &other);
+        let revision = t.stats.revision();
+        t.stats
+            .new_best_chain(t.now, &[applied(&t.genesis.block), applied(&rival)], &[]);
+        assert_ne!(t.stats.revision(), revision, "saved");
+        assert!(matches!(
+            &status(&t.stats),
+            BlockProductionStatus::Orphaned { orphaned_by } if orphaned_by == rival.hash()
+        ));
+        assert_eq!((t.stats.blocks_produced, t.stats.blocks_failed), (1, 0));
+    }
+
     /// Our own block, injected and canonical, with no later win known: the
     /// next best tip ends the won slot, and the block stays produced.
     #[test]
