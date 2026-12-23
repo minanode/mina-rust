@@ -14,18 +14,27 @@ contribute to improving the network's connectivity.
 
 ## Default Peers
 
-The Mina Rust Node includes hardcoded default peers for both mainnet and devnet
-networks to ensure reliable initial connectivity. These peers are defined in the
+Unless you give it peers or run it with `--seed`, the node downloads the
+network's seed list when it starts: the
+[mainnet](https://bootnodes.minaprotocol.com/networks/mainnet.txt) or the
+[devnet](https://bootnodes.minaprotocol.com/networks/devnet.txt) list. It dials
+those seeds and the built-in ones. If it can't download the list within 5
+seconds, it dials the built-in ones alone. A genesis config of your own can name
+another list, as `daemon.peer_list_url`.
+
+Version 0.24.1 and earlier only have the built-in ones.
+
+The built-in peers are defined in the
 [`devnet::default_peers()`](https://o1-labs.github.io/mina-rust/api-docs/mina_core/network/devnet/fn.default_peers.html)
 and
 [`mainnet::default_peers()`](https://o1-labs.github.io/mina-rust/api-docs/mina_core/network/mainnet/fn.default_peers.html)
-functions in `core/src/network.rs`.
+functions in `crates/core/src/network.rs`.
 
 ### Mainnet Default Peers
 
-The mainnet configuration includes a curated list of reliable seed nodes
-operated by various community members and organizations. These peers help new
-nodes bootstrap their connection to the Mina Protocol network.
+The mainnet list names seed nodes operated by various community members and
+organizations. These peers help new nodes bootstrap their connection to the Mina
+Protocol network.
 
 ### Devnet Default Peers
 
@@ -56,7 +65,7 @@ criteria:
 For Rust node-specific peer additions:
 
 1. Fork the [Rust node repository](https://github.com/o1-labs/mina-rust)
-2. Edit the appropriate default peer list in `core/src/network.rs`:
+2. Edit the appropriate default peer list in `crates/core/src/network.rs`:
    - For mainnet: Update the
      [`mainnet::default_peers()`](https://o1-labs.github.io/mina-rust/api-docs/mina_core/network/mainnet/fn.default_peers.html)
      function

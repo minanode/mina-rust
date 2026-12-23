@@ -25,6 +25,9 @@ pub struct NetworkConfig {
     pub account_update_hash_param: &'static poseidon::hash::LazyParam,
     pub constraint_system_digests: &'static [[u8; 16]],
     pub default_peers: Vec<&'static str>,
+    /// Where the network's seeds are listed, for a genesis config that doesn't
+    /// say.
+    pub peer_list_url: &'static str,
     pub circuits_config: &'static CircuitsConfig,
     pub constraint_constants: &'static ConstraintConstants,
 }
@@ -111,6 +114,7 @@ impl NetworkConfig {
             account_update_hash_param: &MAINNET_ZKAPP_BODY,
             constraint_system_digests: &mainnet::CONSTRAINT_SYSTEM_DIGESTS,
             default_peers: mainnet::default_peers(),
+            peer_list_url: mainnet::PEER_LIST_URL,
             circuits_config: &mainnet::CIRCUITS_CONFIG,
             constraint_constants: &mainnet::CONSTRAINT_CONSTANTS,
         }
@@ -125,6 +129,7 @@ impl NetworkConfig {
             account_update_hash_param: &TESTNET_ZKAPP_BODY,
             constraint_system_digests: &devnet::CONSTRAINT_SYSTEM_DIGESTS,
             default_peers: devnet::default_peers(),
+            peer_list_url: devnet::PEER_LIST_URL,
             circuits_config: &devnet::CIRCUITS_CONFIG,
             constraint_constants: &devnet::CONSTRAINT_CONSTANTS,
         }
@@ -250,9 +255,11 @@ pub mod devnet {
             "step-step-proving-key-transaction-snark-proved-4-c7138b1ca988f74220f27805d2828365",
     };
 
-    /// The seeds of `https://bootnodes.minaprotocol.com/networks/devnet.txt`,
-    /// the `peer_list_url` of the Mesa devnet config. Seeds 2 and 3 listen on
-    /// 32012 and 32013, not 10003.
+    /// The `peer_list_url` of the Mesa devnet config.
+    pub const PEER_LIST_URL: &str = "https://bootnodes.minaprotocol.com/networks/devnet.txt";
+
+    /// The seeds of `PEER_LIST_URL`. Seeds 2 and 3 listen on 32012 and 32013,
+    /// not 10003.
     pub fn default_peers() -> Vec<&'static str> {
         vec![
             "/dns4/seed-1.devnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWAdgYL6hv18M3iDBdaK1dRygPivSfAfBNDzie6YqydVbs",
@@ -365,8 +372,10 @@ pub mod mainnet {
             "step-step-proving-key-transaction-snark-proved-4-bb6f6dfb983078a88eeaffe086460bb6",
     };
 
-    /// The seeds of `https://bootnodes.minaprotocol.com/networks/mainnet.txt`,
-    /// the `peer_list_url` of the Mesa mainnet config, as fetched on 2026-12-23.
+    /// The `peer_list_url` of the Mesa mainnet config.
+    pub const PEER_LIST_URL: &str = "https://bootnodes.minaprotocol.com/networks/mainnet.txt";
+
+    /// The seeds of `PEER_LIST_URL`, as fetched on 2026-12-23.
     pub fn default_peers() -> Vec<&'static str> {
         vec![
             "/dns4/mina-mainnet-seed.staketab.com/tcp/10003/p2p/12D3KooWSDTiXcdBVpN12ZqXJ49qCFp8zB1NnovuhZu6A28GLF1J",
