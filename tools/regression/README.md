@@ -890,7 +890,7 @@ RUN=/tmp/native-$(date -u +%H%M) && mkdir -p "$RUN"
     "$MINA" --network mainnet node -d "$RUN/home" \
     -p $HTTP --libp2p-port $P2P \
     --genesis-config "$WORK/genesis-mainnet/mesa-mainnet-without-ledgers.json" \
-    --peer-list-url https://storage.googleapis.com/seed-lists/mainnet_seeds.txt \
+    --peer-list-url https://bootnodes.minaprotocol.com/networks/mainnet.txt \
     --disable-filesystem-logging --verbosity debug &
 PID=$! && echo $PID > "$RUN/pid"
 # Wait for Synced, give it a minute, then stop it and wait for it to exit.
