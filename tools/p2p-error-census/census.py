@@ -46,7 +46,7 @@ What is counted, per log:
     discovered ones (`P2pPeerEvicted`).
 
 Seed attribution uses the mainnet seed list (`--seeds`, the file served at
-https://storage.googleapis.com/seed-lists/mainnet_seeds.txt), with host names
+https://bootnodes.minaprotocol.com/networks/mainnet.txt), with host names
 resolved by the caller into a `--resolved` file of `host=ip,ip` lines, because
 several o1Labs seeds share a pool of node IPs and differ only by port.
 """

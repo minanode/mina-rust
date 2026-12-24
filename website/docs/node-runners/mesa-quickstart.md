@@ -145,7 +145,7 @@ mkdir -p "$RUN/data"
 "$LOCK" node -- "$MINA" node --network mainnet \
   --work-dir "$RUN/data" --port "$HTTP" --libp2p-port "$P2P" \
   --genesis-config "$GENESIS" \
-  --peer-list-url https://storage.googleapis.com/seed-lists/mainnet_seeds.txt \
+  --peer-list-url https://bootnodes.minaprotocol.com/networks/mainnet.txt \
   --disable-filesystem-logging >"$RUN/node.log" 2>&1 &
 NODE_PID=$!
 printf '%s\n' "$NODE_PID" >"$RUN/node.pid"
@@ -295,7 +295,7 @@ mkdir -p "$RUN/data"
 "$LOCK" node -- "$MINA" node --network devnet \
   --work-dir "$RUN/data" --port "$HTTP" --libp2p-port "$P2P" \
   --genesis-config "$PWD/genesis_ledgers/mesa-devnet-without-ledgers.json" \
-  --peer-list-url https://storage.googleapis.com/seed-lists/devnet_seeds.txt \
+  --peer-list-url https://bootnodes.minaprotocol.com/networks/devnet.txt \
   --disable-filesystem-logging >"$RUN/node.log" 2>&1 &
 NODE_PID=$!
 ```

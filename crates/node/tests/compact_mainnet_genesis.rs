@@ -140,6 +140,10 @@ fn compact_mainnet_genesis_is_ocamls() {
         daemon.peer_list_url(),
         ocaml_config.daemon.as_ref().and_then(Daemon::peer_list_url)
     );
+    assert_eq!(
+        daemon.peer_list_url().as_deref(),
+        Some(mina_core::network::mainnet::PEER_LIST_URL)
+    );
 
     // The protocol constants.
     let constants = &loaded.constants;

@@ -470,8 +470,10 @@ impl FromStr for SignalingMethod {
             return Err(SignalingMethodParseError::NotEnoughArgs);
         }
 
-        let method_end_index = s[1..]
-            .find('/')
+        // The first character may be longer than a byte.
+        let method_end_index = s
+            .get(1..)
+            .and_then(|rest| rest.find('/'))
             .map(|i| i + 1)
             .filter(|i| s.len() > *i)
             .ok_or(SignalingMethodParseError::NotEnoughArgs)?;
@@ -704,6 +706,13 @@ mod tests {
     fn test_from_str_http_missing_port() {
         let result: Result<SignalingMethod, _> = "/http/example.com".parse();
         assert_eq!(result, Err(SignalingMethodParseError::NotEnoughArgs));
+    }
+
+    #[test]
+    fn a_method_may_start_with_any_character() {
+        for method in ["\u{e9}", "\u{e9}/example.com/443"] {
+            assert!(method.parse::<SignalingMethod>().is_err());
+        }
     }
 
     #[test]

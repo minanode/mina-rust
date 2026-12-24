@@ -25,6 +25,9 @@ pub struct NetworkConfig {
     pub account_update_hash_param: &'static poseidon::hash::LazyParam,
     pub constraint_system_digests: &'static [[u8; 16]],
     pub default_peers: Vec<&'static str>,
+    /// Where the network's seeds are listed, for a genesis config that doesn't
+    /// say.
+    pub peer_list_url: &'static str,
     pub circuits_config: &'static CircuitsConfig,
     pub constraint_constants: &'static ConstraintConstants,
 }
@@ -111,6 +114,7 @@ impl NetworkConfig {
             account_update_hash_param: &MAINNET_ZKAPP_BODY,
             constraint_system_digests: &mainnet::CONSTRAINT_SYSTEM_DIGESTS,
             default_peers: mainnet::default_peers(),
+            peer_list_url: mainnet::PEER_LIST_URL,
             circuits_config: &mainnet::CIRCUITS_CONFIG,
             constraint_constants: &mainnet::CONSTRAINT_CONSTANTS,
         }
@@ -125,6 +129,7 @@ impl NetworkConfig {
             account_update_hash_param: &TESTNET_ZKAPP_BODY,
             constraint_system_digests: &devnet::CONSTRAINT_SYSTEM_DIGESTS,
             default_peers: devnet::default_peers(),
+            peer_list_url: devnet::PEER_LIST_URL,
             circuits_config: &devnet::CIRCUITS_CONFIG,
             constraint_constants: &devnet::CONSTRAINT_CONSTANTS,
         }
@@ -250,9 +255,11 @@ pub mod devnet {
             "step-step-proving-key-transaction-snark-proved-4-c7138b1ca988f74220f27805d2828365",
     };
 
-    /// The seeds of `https://bootnodes.minaprotocol.com/networks/devnet.txt`,
-    /// the `peer_list_url` of the Mesa devnet config. Seeds 2 and 3 listen on
-    /// 32012 and 32013, not 10003.
+    /// The `peer_list_url` of the Mesa devnet config.
+    pub const PEER_LIST_URL: &str = "https://bootnodes.minaprotocol.com/networks/devnet.txt";
+
+    /// The seeds of `PEER_LIST_URL`. Seeds 2 and 3 listen on 32012 and 32013,
+    /// not 10003.
     pub fn default_peers() -> Vec<&'static str> {
         vec![
             "/dns4/seed-1.devnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWAdgYL6hv18M3iDBdaK1dRygPivSfAfBNDzie6YqydVbs",
@@ -365,18 +372,20 @@ pub mod mainnet {
             "step-step-proving-key-transaction-snark-proved-4-bb6f6dfb983078a88eeaffe086460bb6",
     };
 
+    /// The `peer_list_url` of the Mesa mainnet config.
+    pub const PEER_LIST_URL: &str = "https://bootnodes.minaprotocol.com/networks/mainnet.txt";
+
+    /// The seeds of `PEER_LIST_URL`, as fetched on 2026-12-23.
     pub fn default_peers() -> Vec<&'static str> {
         vec![
             "/dns4/mina-mainnet-seed.staketab.com/tcp/10003/p2p/12D3KooWSDTiXcdBVpN12ZqXJ49qCFp8zB1NnovuhZu6A28GLF1J",
-            "/dns4/mina-seed.bitcat365.com/tcp/10001/p2p/12D3KooWQzozNTDKL7MqUh6Nh11GMA4pQhRCAsNTRWxCAzAi4VbE",
-            "/dns4/production-mainnet-libp2p.minaprotocol.network/tcp/10000/p2p/12D3KooWPywsM191KGGNVGiNqN35nyyJg4W2BhhYukF6hP9YBR8q",
-            "/dns4/seed-1.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWCa1d7G3SkRxy846qTvdAFX69NnoYZ32orWVLqJcDVGHW",
-            "/dns4/seed-2.mainnet.gcp.o1test.net/tcp/32002/p2p/12D3KooWK4NfthViCTyLgVQa1WvqDC1NccVxGruCXCZUt3GqvFvn",
-            "/dns4/seed-3.mainnet.gcp.o1test.net/tcp/32003/p2p/12D3KooWNofeYVAJXA3WGg2qCDhs3GEe71kTmKpFQXRbZmCz1Vr7",
-            "/dns4/seed-4.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWEdBiTUQqxp3jeuWaZkwiSNcFxC6d6Tdq7u2Lf2ZD2Q6X",
-            "/dns4/seed-5.mainnet.gcp.o1test.net/tcp/32005/p2p/12D3KooWL1DJTigSwuKQRfQE3p7puFUqfbHjXbZJ9YBWtMNpr3GU",
-            "/dns4/seed-6.mainnet.gcp.o1test.net/tcp/32006/p2p/12D3KooWHGx4u32n42ub7dJNxAcAhwiA1WDq1Zsjn3k7RsS11pE8",
-            "/dns4/seed.minaexplorer.com/tcp/8302/p2p/12D3KooWR7coZtrMHvsgsfiWq2GESYypac3i29LFGp6EpbtjxBiJ",
+            "/dns4/mina-seed.bitcat.network/tcp/10001/p2p/12D3KooWQzozNTDKL7MqUh6Nh11GMA4pQhRCAsNTRWxCAzAi4VbE",
+            "/dns4/seed-1.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWJPpzTxxYaWThidUPkGqyrD1E1kjx48pbqdnUbpQZFczy",
+            "/dns4/seed-2.mainnet.gcp.o1test.net/tcp/32002/p2p/12D3KooWSYD3dMCDvxD35N3tVBrFb1rqwCcDSJEdZyZSJbSNnjYo",
+            "/dns4/seed-3.mainnet.gcp.o1test.net/tcp/32003/p2p/12D3KooWC8gniu1zHQyhPUqVSXWBg12csjBnPPFK8cTfaF4aizh6",
+            "/dns4/seed-4.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWG3xHqa1J4spNkkDk4yS3VmUiCA2pxM4xHyEeKccNcGfK",
+            "/dns4/seed-5.mainnet.gcp.o1test.net/tcp/32005/p2p/12D3KooWDdefyGobrv78TM97KFKw8m21nzKtcFhBsEjLb9wxcAVC",
+            "/dns4/seed-6.mainnet.gcp.o1test.net/tcp/32006/p2p/12D3KooWSjWwzwQNQ9i7WKxE4NJfwCguNwhfJ7ec3YUx3FCtXkKa",
             "/dns4/seed.minataur.net/tcp/8302/p2p/12D3KooWNyExDzG8T1BYXHpXQS66kaw3zi6qi5Pg9KD3GEyHW5FF",
             "/dns4/seed.piconbello.com/tcp/10001/p2p/12D3KooWRFac2AztcTeen2DYNwnTrmVBvwNDsRiFpDVdTkwdFAHP",
         ]

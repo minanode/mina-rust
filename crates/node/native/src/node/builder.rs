@@ -19,7 +19,7 @@ use mina_node::{
     daemon_json::Daemon,
     p2p::{
         channels::ChannelId, connection::outgoing::P2pConnectionOutgoingInitOpts,
-        identity::SecretKey as P2pSecretKey, P2pLimits, P2pMeshsubConfig, P2pTimeouts,
+        identity::SecretKey as P2pSecretKey, P2pLimits, P2pMeshsubConfig, P2pTimeouts, PeerId,
     },
     service::Recorder,
     snark::{get_srs, BlockVerifier, LazyVerifierSRS, TransactionVerifier},
@@ -53,6 +53,9 @@ pub struct NodeBuilder {
     p2p_sec_key: Option<P2pSecretKey>,
     /// If `true`, node acts as seed (no initial peers needed).
     p2p_is_seed: bool,
+    /// If `true`, the initial peers come from a list the operator chose, even
+    /// if it has none.
+    p2p_has_peer_list: bool,
     /// If `true`, P2P service already spawned via custom task spawner.
     p2p_is_started: bool,
     /// If `Some`, enables block production. If `None`, node is non-producing.
@@ -139,6 +142,7 @@ impl NodeBuilder {
             },
             p2p_sec_key: None,
             p2p_is_seed: false,
+            p2p_has_peer_list: false,
             p2p_is_started: false,
             block_producer: None,
             archive: None,
@@ -263,6 +267,7 @@ impl NodeBuilder {
 
     /// Extend p2p initial peers from file.
     pub fn initial_peers_from_file(&mut self, path: impl AsRef<Path>) -> anyhow::Result<&mut Self> {
+        self.p2p_has_peer_list = true;
         peers_from_reader(
             &mut self.p2p.initial_peers,
             File::open(&path).context(anyhow::anyhow!(
@@ -283,6 +288,7 @@ impl NodeBuilder {
         &mut self,
         url: impl reqwest::IntoUrl,
     ) -> anyhow::Result<&mut Self> {
+        self.p2p_has_peer_list = true;
         let url = url.into_url().context("failed to parse peers url")?;
         peers_from_reader(
             &mut self.p2p.initial_peers,
@@ -588,6 +594,55 @@ impl NodeBuilder {
         self
     }
 
+    /// The initial peers but the node itself, with their names resolved. A node
+    /// given none dials the network's seeds: those of its online list, as the
+    /// OCaml node does, and the built-in ones, in case the list is of no use.
+    fn peers_to_dial(
+        &mut self,
+        own_id: &PeerId,
+        built_in: Vec<P2pConnectionOutgoingInitOpts>,
+        timeout: Duration,
+    ) -> Vec<P2pConnectionOutgoingInitOpts> {
+        let mut peers = std::mem::take(&mut self.p2p.initial_peers);
+        if peers.is_empty() && !self.p2p_is_seed {
+            if !self.p2p_has_peer_list {
+                peers = self.listed_seeds(timeout);
+            }
+            for seed in built_in {
+                if !peers.iter().any(|peer| peer.peer_id() == seed.peer_id()) {
+                    peers.push(seed);
+                }
+            }
+        }
+        peers.retain(|opts| opts.peer_id() != own_id);
+        resolve_parallel(peers, |opts| match opts {
+            P2pConnectionOutgoingInitOpts::LibP2P(mut opts) => {
+                opts.host = opts.host.resolve()?;
+                Some(P2pConnectionOutgoingInitOpts::LibP2P(opts))
+            }
+            x => Some(x),
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// The seeds of the list that the genesis config names, or else of the
+    /// network's official one. None if it can't be downloaded.
+    fn listed_seeds(&self, timeout: Duration) -> Vec<P2pConnectionOutgoingInitOpts> {
+        let official = || mina_core::NetworkConfig::global().peer_list_url.to_owned();
+        let url = self.daemon_conf.peer_list_url().unwrap_or_else(official);
+        let server = url_origin(&url);
+        download_peers(url, timeout).unwrap_or_else(|error| {
+            mina_core::warn!(
+                mina_core::log::system_time();
+                kind = "SeedListUnavailable",
+                summary = format!("no seed list from {server}, using the built-in seeds: {error:#}"),
+            );
+            Vec::new()
+        })
+    }
+
     pub fn build(mut self) -> anyhow::Result<Node> {
         // Whichever setter put it there, a produced block must propose only a
         // version that peers accept and an archive stores.
@@ -601,26 +656,11 @@ impl NodeBuilder {
         }
         let p2p_sec_key = self.p2p_sec_key.clone().unwrap_or_else(P2pSecretKey::rand);
         self.p2p_sec_key(p2p_sec_key.clone());
-        if self.p2p.initial_peers.is_empty() && !self.p2p_is_seed {
-            self.p2p.initial_peers = default_peers();
-        }
-
-        let filtered: Vec<_> = self
-            .p2p
-            .initial_peers
-            .into_iter()
-            .filter(|opts| *opts.peer_id() != p2p_sec_key.public_key().peer_id())
-            .collect();
-        self.p2p.initial_peers = resolve_parallel(filtered, |opts| match opts {
-            P2pConnectionOutgoingInitOpts::LibP2P(mut opts) => {
-                opts.host = opts.host.resolve()?;
-                Some(P2pConnectionOutgoingInitOpts::LibP2P(opts))
-            }
-            x => Some(x),
-        })
-        .into_iter()
-        .flatten()
-        .collect();
+        self.p2p.initial_peers = self.peers_to_dial(
+            &p2p_sec_key.public_key().peer_id(),
+            default_peers(),
+            PEER_LIST_TIMEOUT,
+        );
 
         let srs = self
             .verifier_srs
@@ -730,6 +770,56 @@ impl NodeBuilder {
     }
 }
 
+/// How long a start waits for the network's seed list.
+const PEER_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+/// A list of seeds is about a kilobyte.
+const PEER_LIST_MAX_BYTES: u64 = 1 << 14;
+
+/// The URL without what may be secret, for the log.
+fn url_origin(url: &str) -> String {
+    reqwest::Url::parse(url).map_or_else(
+        |_| "a malformed URL".to_owned(),
+        |url| url.origin().ascii_serialization(),
+    )
+}
+
+/// The peers listed at the URL, if it gives them within the timeout.
+fn download_peers(
+    url: String,
+    timeout: Duration,
+) -> anyhow::Result<Vec<P2pConnectionOutgoingInitOpts>> {
+    let download = move || -> anyhow::Result<Vec<_>> {
+        let client = reqwest::blocking::Client::builder().timeout(timeout);
+        // The tests' servers are local.
+        #[cfg(test)]
+        let client = client.no_proxy();
+        let response = client
+            .build()
+            .and_then(|client| client.get(url).send()?.error_for_status())
+            .map_err(reqwest::Error::without_url)?;
+        let mut list = Vec::new();
+        response
+            .take(PEER_LIST_MAX_BYTES + 1)
+            .read_to_end(&mut list)?;
+        anyhow::ensure!(
+            list.len() as u64 <= PEER_LIST_MAX_BYTES,
+            "the list is too long"
+        );
+        let peers = parse_peers(&*list)?;
+        Ok(peers.into_iter().map(|(_, peer)| peer).collect())
+    };
+    // On a thread that is left behind when time is up: the client's own timeout
+    // starts again with each read. The client also panics on a thread of an
+    // async runtime, where a caller may build its node.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("seed-list".to_owned())
+        .spawn(move || sender.send(download()))?;
+    receiver
+        .recv_timeout(timeout)
+        .context("the download didn't end in time")?
+}
+
 fn default_peers() -> Vec<P2pConnectionOutgoingInitOpts> {
     mina_core::NetworkConfig::global()
         .default_peers
@@ -742,6 +832,20 @@ fn peers_from_reader(
     peers: &mut Vec<P2pConnectionOutgoingInitOpts>,
     read: impl Read,
 ) -> anyhow::Result<()> {
+    let parsed = parse_peers(read)?;
+    let resolved = resolve_parallel(parsed, |(raw, opts)| (raw, opts.with_host_resolved()));
+    for (raw, opts) in resolved {
+        if let Some(opts) = opts {
+            peers.push(opts);
+        } else {
+            mina_core::warn!("Peer address name resolution failed, skipping: {:?}", raw);
+        }
+    }
+    Ok(())
+}
+
+/// The addresses in a list of one a line, each with its text.
+fn parse_peers(read: impl Read) -> anyhow::Result<Vec<(String, P2pConnectionOutgoingInitOpts)>> {
     let reader = BufReader::new(read);
     let mut parsed = Vec::new();
     for line in reader.lines() {
@@ -755,15 +859,7 @@ fn peers_from_reader(
             Err(e) => mina_core::warn!("Peer address parse error: {:?}", e),
         }
     }
-    let resolved = resolve_parallel(parsed, |(raw, opts)| (raw, opts.with_host_resolved()));
-    for (raw, opts) in resolved {
-        if let Some(opts) = opts {
-            peers.push(opts);
-        } else {
-            mina_core::warn!("Peer address name resolution failed, skipping: {:?}", raw);
-        }
-    }
-    Ok(())
+    Ok(parsed)
 }
 
 const MAX_PEER_RESOLVE_THREADS: usize = 16;
@@ -814,4 +910,173 @@ fn resolve_parallel<T: Send, R: Send, F: Fn(T) -> R + Sync>(items: Vec<T>, f: F)
         .into_iter()
         .filter_map(|m| m.into_inner().ok().flatten())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Write, net::TcpListener, time::Instant};
+
+    use mina_node::config::DEVNET_CONFIG;
+
+    use super::*;
+
+    const SEED: &str =
+        "/ip4/127.0.0.1/tcp/10003/p2p/12D3KooWJPpzTxxYaWThidUPkGqyrD1E1kjx48pbqdnUbpQZFczy";
+    const BUILT_IN: &str =
+        "/ip4/127.0.0.1/tcp/10004/p2p/12D3KooWG3xHqa1J4spNkkDk4yS3VmUiCA2pxM4xHyEeKccNcGfK";
+
+    fn seed() -> P2pConnectionOutgoingInitOpts {
+        SEED.parse().unwrap()
+    }
+
+    fn built_in() -> P2pConnectionOutgoingInitOpts {
+        BUILT_IN.parse().unwrap()
+    }
+
+    /// The URL of a server that gives its first caller to this function.
+    fn serve(answer: impl FnOnce(std::net::TcpStream) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/seeds.txt", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            answer(stream)
+        });
+        url
+    }
+
+    fn list(status: &'static str, body: impl Into<String>) -> String {
+        let body = body.into();
+        serve(move |mut stream| {
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all((head + &body).as_bytes());
+        })
+    }
+
+    /// A node whose genesis config names this list.
+    fn node(url: &str) -> NodeBuilder {
+        let daemon = serde_json::json!({ "peer_list_url": url });
+        let daemon = serde_json::from_value(daemon).unwrap();
+        NodeBuilder::new(None, daemon, DEVNET_CONFIG.clone())
+    }
+
+    fn dialled(mut node: NodeBuilder) -> Vec<P2pConnectionOutgoingInitOpts> {
+        let own_id = P2pSecretKey::deterministic(1).public_key().peer_id();
+        node.peers_to_dial(&own_id, vec![built_in()], Duration::from_secs(2))
+    }
+
+    #[test]
+    fn a_node_given_no_peers_dials_the_listed_seeds() {
+        let url = list("200 OK", format!("{SEED}\n\nnot a peer\n"));
+        assert_eq!(dialled(node(&url)), [seed(), built_in()]);
+        // Each once.
+        let url = list("200 OK", format!("{BUILT_IN}\n{SEED}"));
+        assert_eq!(dialled(node(&url)), [built_in(), seed()]);
+        // On a thread where the blocking client can't run.
+        let url = list("200 OK", SEED);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let peers = runtime.block_on(async { dialled(node(&url)) });
+        assert_eq!(peers, [seed(), built_in()]);
+    }
+
+    #[test]
+    fn a_node_given_peers_or_a_list_downloads_nothing() {
+        let untouched = |set: &dyn Fn(&mut NodeBuilder)| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut node = node(&format!("http://{}/", listener.local_addr().unwrap()));
+            set(&mut node);
+            let peers = dialled(node);
+            assert!(listener.accept().is_err());
+            peers
+        };
+        let given = untouched(&|node| {
+            node.initial_peers([seed()]);
+        });
+        assert_eq!(given, [seed()]);
+        let as_seed = untouched(&|node| {
+            node.p2p_seed_node();
+        });
+        assert_eq!(as_seed, []);
+        let empty_list = untouched(&|node| {
+            let empty = tempfile::NamedTempFile::new().unwrap();
+            node.initial_peers_from_file(empty.path()).unwrap();
+        });
+        assert_eq!(empty_list, [built_in()]);
+    }
+
+    #[test]
+    fn a_list_of_no_use_leaves_the_built_in_seeds() {
+        let too_long = format!("{SEED}\n").repeat(1000);
+        for url in [
+            list("404 Not Found", SEED),
+            list("200 OK", "<html></html>"),
+            list("200 OK", ""),
+            list("200 OK", too_long),
+            serve(drop),
+            "not a url".to_owned(),
+        ] {
+            assert_eq!(dialled(node(&url)), [built_in()], "{url}");
+        }
+
+        // The node itself is never dialled.
+        let url = list("200 OK", SEED);
+        let peers = node(&url).peers_to_dial(
+            seed().peer_id(),
+            vec![seed(), built_in()],
+            Duration::from_secs(2),
+        );
+        assert_eq!(peers, [built_in()]);
+    }
+
+    #[test]
+    fn a_secret_in_the_url_is_not_logged() {
+        let with_secret = |url: String| url.replace("seeds.txt", "secret?key=secret");
+        for url in [list("404 Not Found", ""), serve(drop)].map(with_secret) {
+            assert!(url.contains("secret"));
+            let error = download_peers(url.clone(), Duration::from_secs(2)).unwrap_err();
+            let logged = format!("{} {error:?} {error:#}", url_origin(&url));
+            assert!(!logged.contains("secret"), "{logged}");
+        }
+        assert_eq!(
+            url_origin("https://user:secret@example.com/secret"),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn a_slow_list_is_given_up_in_time() {
+        let silent = serve(|stream| {
+            std::thread::sleep(Duration::from_secs(20));
+            drop(stream);
+        });
+        // Each byte comes well within the client's timeout.
+        let trickle = serve(|mut stream| {
+            let head = "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            while stream.write_all(b"\n").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        for url in [silent, trickle] {
+            let start = Instant::now();
+            assert!(download_peers(url, Duration::from_millis(500)).is_err());
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn every_built_in_seed_is_a_peer_address() {
+        for peer in [
+            mina_core::network::mainnet::default_peers(),
+            mina_core::network::devnet::default_peers(),
+        ]
+        .concat()
+        {
+            assert!(peer.parse::<P2pConnectionOutgoingInitOpts>().is_ok());
+        }
+    }
 }
