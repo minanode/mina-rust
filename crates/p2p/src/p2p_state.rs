@@ -631,6 +631,23 @@ impl P2pState {
         }
         let peer_id = *opts.peer_id();
         self.add_dial_address(peer_id, opts.clone(), None);
+        // A seed may be configured at several addresses. The next dial tries
+        // another one if this fails.
+        let config = self.dial_backoff_config();
+        let others: Vec<_> = self
+            .config
+            .initial_peers
+            .iter()
+            .filter(|other| *other.peer_id() == peer_id && *other != opts)
+            .filter(|other| {
+                let addr = other.libp2p_socket_addr();
+                !self.dial_backoff.is_stale(&peer_id, addr, now, &config)
+            })
+            .cloned()
+            .collect();
+        for other in others {
+            self.add_dial_address(peer_id, other, None);
+        }
         let addr = opts.libp2p_socket_addr();
         let redial = self.dial_backoff.is_redial(&peer_id, addr);
         let failures = self.dial_backoff.peer(&peer_id).map_or(0, |e| e.failures);

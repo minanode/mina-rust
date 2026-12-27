@@ -443,22 +443,33 @@ fn an_address_that_comes_during_a_dial_waits_for_its_end() {
 
 #[test]
 fn a_seed_with_an_address_and_a_name_is_dialled_at_both() {
-    let mut s = state(&[1]);
-    assert_eq!(timer_dials(&mut s, 0), vec![peer(1)]);
-    let error = P2pConnectionOutgoingAction::Error {
-        peer_id: peer(1),
-        error: P2pConnectionOutgoingError::FinalizeError("refused".to_owned()),
-    };
-    apply(&mut s, error, 1);
-
     let name = P2pConnectionOutgoingInitOpts::LibP2P((peer(1), addr(9)).into());
-    let action = P2pPeerAction::InitialPeerResolved { opts: name.clone() };
-    assert!(action.is_enabled(&s.0, at(5)));
-    apply(&mut s, action.clone(), 5);
-    assert!(!action.is_enabled(&s.0, at(5)));
-    assert_eq!(s.0.config.initial_peers, [opts(1), name.clone()]);
-    let next = s.0.reconnect_candidates(at(600)).next();
-    assert_eq!(next, Some(&name));
+    // The name resolves before the first dial, or after it.
+    for before in [true, false] {
+        let mut s = state(&[1]);
+        let resolve = |s: &mut State, t| {
+            let action = P2pPeerAction::InitialPeerResolved { opts: name.clone() };
+            assert!(action.is_enabled(&s.0, at(t)));
+            apply(s, action.clone(), t);
+            assert!(!action.is_enabled(&s.0, at(t)));
+            assert_eq!(s.0.config.initial_peers, [opts(1), name.clone()]);
+        };
+        if before {
+            resolve(&mut s, 0);
+        }
+        assert_eq!(timer_dials(&mut s, 0), vec![peer(1)]);
+        assert_eq!(s.0.peers[&peer(1)].dial_opts, Some(opts(1)));
+        let error = P2pConnectionOutgoingAction::Error {
+            peer_id: peer(1),
+            error: P2pConnectionOutgoingError::FinalizeError("refused".to_owned()),
+        };
+        apply(&mut s, error, 1);
+        if !before {
+            resolve(&mut s, 5);
+        }
+        let next = s.0.reconnect_candidates(at(600)).next();
+        assert_eq!(next, Some(&name));
+    }
 }
 
 fn outage() -> State {

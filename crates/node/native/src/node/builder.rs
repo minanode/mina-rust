@@ -599,7 +599,7 @@ impl NodeBuilder {
     /// whose name doesn't resolve yet. A node given none dials the network's
     /// seeds: those of its online list, as the OCaml node does, and the
     /// built-in ones, in case the list is of no use. One given a list of its
-    /// own dials the built-in ones only if they resolve and no peer of that
+    /// own dials the built-in ones only if they resolve and no name of that
     /// list does.
     fn peers_to_dial(
         &mut self,
@@ -607,17 +607,19 @@ impl NodeBuilder {
         built_in: Vec<P2pConnectionOutgoingInitOpts>,
         timeout: Duration,
     ) -> ResolvedAndNot {
-        let resolve = |mut peers: Vec<P2pConnectionOutgoingInitOpts>| {
-            peers.retain(|opts| opts.peer_id() != own_id);
-            resolve_hosts(peers)
+        let others = |(mut resolved, mut unresolved): ResolvedAndNot| {
+            for peers in [&mut resolved, &mut unresolved] {
+                peers.retain(|opts| opts.peer_id() != own_id);
+            }
+            (resolved, unresolved)
         };
         let mut peers = std::mem::take(&mut self.p2p.initial_peers);
         if !peers.is_empty() && self.p2p_has_peer_list && !self.p2p_is_seed {
-            let (mut peers, unresolved) = resolve(peers);
+            let (mut peers, unresolved) = resolve_hosts(peers);
             if peers.is_empty() {
-                (peers, _) = resolve(built_in);
+                (peers, _) = resolve_hosts(built_in);
             }
-            return (peers, unresolved);
+            return others((peers, unresolved));
         }
         if peers.is_empty() && !self.p2p_is_seed {
             if !self.p2p_has_peer_list {
@@ -629,7 +631,7 @@ impl NodeBuilder {
                 }
             }
         }
-        resolve(peers)
+        others(resolve_hosts(peers))
     }
 
     /// The seeds of the list that the genesis config names, or else of the
@@ -1133,6 +1135,17 @@ mod tests {
         assert_eq!(peers(built_in()), (vec![built_in()], kept.clone()));
         // No name resolves, as without a network: the node waits for its list.
         assert_eq!(peers(named("other.invalid")), (vec![], kept));
+    }
+
+    #[test]
+    fn a_list_of_the_node_itself_alone_dials_nobody() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "{SEED}").unwrap();
+        let mut node = node("not a url");
+        node.initial_peers_from_file(file.path()).unwrap();
+        let own_id = *seed().peer_id();
+        let peers = node.peers_to_dial(&own_id, vec![built_in()], Duration::from_secs(2));
+        assert_eq!(peers, (vec![], vec![]));
     }
 
     #[test]
