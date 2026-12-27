@@ -35,7 +35,8 @@ pub enum P2pPeerAction {
         addr: SocketAddr,
         answered_by: PeerId,
     },
-    /// The name of an initial peer, which didn't resolve at the start, has.
+    /// The name of an initial peer, which didn't resolve at the start, has. It
+    /// may come before p2p is initialized.
     #[action_event(level = info, fields(display(opts)))]
     InitialPeerResolved { opts: P2pConnectionOutgoingInitOpts },
 }
@@ -101,9 +102,7 @@ impl redux::EnablingCondition<P2pState> for P2pPeerAction {
                 answered_by,
                 ..
             } => peer_id != answered_by,
-            P2pPeerAction::InitialPeerResolved { opts } => {
-                *opts.peer_id() != state.my_id() && !state.is_seed(opts.peer_id())
-            }
+            P2pPeerAction::InitialPeerResolved { opts } => state.config.takes_initial_peer(opts),
         }
     }
 }

@@ -2,7 +2,8 @@ use mina_core::{bug_condition, Substate};
 use redux::{ActionWithMeta, Timestamp};
 
 use crate::{
-    channels::rpc::peer_rpc_limit, P2pPeerState, P2pPeerStatus, P2pPeerStatusReady, P2pState,
+    channels::rpc::peer_rpc_limit, connection::outgoing::P2pConnectionOutgoingInitOpts,
+    P2pPeerState, P2pPeerStatus, P2pPeerStatusReady, P2pState,
 };
 
 use super::P2pPeerAction;
@@ -177,20 +178,24 @@ impl P2pPeerState {
                 Ok(())
             }
             P2pPeerAction::InitialPeerResolved { opts } => {
-                // As `P2pState::new` does with those that resolve at the start.
-                #[cfg(feature = "p2p-libp2p")]
-                if let crate::connection::outgoing::P2pConnectionOutgoingInitOpts::LibP2P(peer) =
-                    &opts
-                {
-                    let discovery = &mut p2p_state.network.scheduler.discovery_state;
-                    if let Some(discovery) = discovery {
-                        let (peer_id, addr) = peer.into();
-                        let entry = crate::P2pNetworkKadEntry::new(peer_id, vec![addr])
-                            .map_err(|e| e.to_string())?;
-                        let _ = discovery.routing_table.insert(entry);
-                    }
+                p2p_state.config.initial_peers.push(opts.clone());
+                let P2pConnectionOutgoingInitOpts::LibP2P(peer) = &opts else {
+                    return Ok(());
+                };
+                // Discovery may have found it before, at another address.
+                if p2p_state.peers.contains_key(&peer.peer_id) {
+                    p2p_state.add_dial_address(peer.peer_id, opts.clone(), None);
                 }
-                p2p_state.config.initial_peers.push(opts);
+                #[cfg(feature = "p2p-libp2p")]
+                {
+                    let (peer_id, addr) = peer.into();
+                    state_context.into_dispatcher().push(
+                        crate::P2pNetworkKademliaAction::UpdateRoutingTable {
+                            peer_id,
+                            addrs: vec![addr],
+                        },
+                    );
+                }
                 Ok(())
             }
         }

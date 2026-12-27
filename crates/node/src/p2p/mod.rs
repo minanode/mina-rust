@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod initial_peer_tests;
+#[cfg(test)]
 mod privacy_tests;
 
 mod catchup;

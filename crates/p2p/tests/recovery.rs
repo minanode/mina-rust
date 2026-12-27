@@ -318,9 +318,7 @@ fn a_seed_whose_name_resolves_later_is_dialled_as_a_seed() {
     assert!(timer_dials(&mut s, 0).is_empty());
 
     let day = 86_400;
-    let resolved = P2pPeerAction::InitialPeerResolved { opts: opts(1) };
-    assert!(resolved.is_enabled(&s.0, at(day)));
-    apply(&mut s, resolved.clone(), day);
+    resolved(&mut s, 1, day);
     assert!(s.0.is_seed(&peer(1)));
     let key = mina_p2p::P2pNetworkKadKey::try_from(&peer(1)).unwrap();
     assert!(kad(&mut s).routing_table.look_up(&key).is_some());
@@ -333,9 +331,55 @@ fn a_seed_whose_name_resolves_later_is_dialled_as_a_seed() {
     assert_eq!(timer_dials(&mut s, day), vec![peer(1)]);
 
     // Each seed once, and never the node itself.
-    assert!(!resolved.is_enabled(&s.0, at(day)));
+    let again = P2pPeerAction::InitialPeerResolved { opts: opts(1) };
+    assert!(!again.is_enabled(&s.0, at(day)));
     let own = P2pConnectionOutgoingInitOpts::LibP2P((s.0.my_id(), addr(2)).into());
     assert!(!P2pPeerAction::InitialPeerResolved { opts: own }.is_enabled(&s.0, at(day)));
+}
+
+/// A seed's name resolves: the action, and the routing table update after it.
+fn resolved(s: &mut State, n: u8, t: u64) {
+    let action = P2pPeerAction::InitialPeerResolved { opts: opts(n) };
+    assert!(action.is_enabled(&s.0, at(t)));
+    let updates = apply_traced(s, action, t);
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    for update in updates {
+        assert!(update.is_enabled(&s.0, at(t)));
+        apply(s, update, t);
+    }
+}
+
+#[test]
+fn a_seed_discovered_before_its_name_resolves_gets_the_address_of_the_name() {
+    // Another peer told us an address where the seed isn't.
+    let mut s = state(&[]);
+    let elsewhere = P2pConnectionOutgoingInitOpts::LibP2P((peer(1), addr(9)).into());
+    let discovered = P2pPeerAction::Discovered {
+        peer_id: peer(1),
+        dial_opts: Some(elsewhere),
+    };
+    apply(&mut s, discovered, 0);
+    assert!(!s.0.dial_address_known(&peer(1), &opts(1)));
+    resolved(&mut s, 1, 1);
+    assert!(s.0.dial_address_known(&peer(1), &opts(1)));
+
+    // Another peer id answered at the address of the name: it isn't a place
+    // to look for this one, for now.
+    let mut s = state(&[]);
+    apply(
+        &mut s,
+        P2pPeerAction::Stale {
+            peer_id: peer(1),
+            addr: addr(1),
+            answered_by: peer(2),
+        },
+        0,
+    );
+    resolved(&mut s, 1, 1);
+    let key = mina_p2p::P2pNetworkKadKey::try_from(&peer(1)).unwrap();
+    assert!(kad(&mut s).routing_table.look_up(&key).is_none());
+    assert!(timer_dials(&mut s, 1).is_empty());
+    assert_eq!(timer_dials(&mut s, 3601), vec![peer(1)]);
 }
 
 fn outage() -> State {

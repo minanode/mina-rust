@@ -896,15 +896,12 @@ fn resolve_later(
     std::thread::Builder::new()
         .name("peer-names".to_owned())
         .spawn(move || {
-            while !peers.is_empty() {
+            while !peers.is_empty() && !events.is_closed() {
                 std::thread::sleep(wait);
                 wait = (wait * 2).min(RESOLVE_WAIT_MAX);
                 let (resolved, unresolved) = resolve(peers);
                 for peer in resolved {
-                    let event = P2pEvent::InitialPeerResolved(peer).into();
-                    if events.send(event).is_err() {
-                        return;
-                    }
+                    let _ = events.send(P2pEvent::InitialPeerResolved(peer).into());
                 }
                 peers = unresolved;
             }
@@ -964,7 +961,12 @@ fn resolve_parallel<T: Send, R: Send, F: Fn(T) -> R + Sync>(items: Vec<T>, f: F)
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Write, net::TcpListener, time::Instant};
+    use std::{
+        io::Write,
+        net::TcpListener,
+        sync::mpsc::{RecvTimeoutError, TryRecvError},
+        time::Instant,
+    };
 
     use mina_node::{config::DEVNET_CONFIG, event_source::Event};
 
@@ -1106,7 +1108,9 @@ mod tests {
         let (events, mut received) = mina_core::channels::mpsc::unbounded_channel();
         // No network at first, and then one name that never resolves.
         let mut rounds = 0;
+        let (running, ended) = std::sync::mpsc::channel::<()>();
         let resolve = move |peers| {
+            let _ = &running;
             rounds += 1;
             match rounds {
                 ..=3 => (vec![], peers),
@@ -1121,6 +1125,12 @@ mod tests {
         assert_eq!(peer, seed());
         std::thread::sleep(Duration::from_millis(100));
         assert!(received.is_empty());
+        assert_eq!(ended.try_recv(), Err(TryRecvError::Empty));
+
+        // It ends with the node.
+        drop(received);
+        let end = ended.recv_timeout(Duration::from_secs(20));
+        assert_eq!(end, Err(RecvTimeoutError::Disconnected));
     }
 
     #[test]

@@ -96,6 +96,11 @@ pub mod mpsc {
             Arc::weak_count(&self.1)
         }
 
+        /// Whether the receiver is gone.
+        pub fn is_closed(&self) -> bool {
+            self.0.is_disconnected()
+        }
+
         pub fn send(&self, message: T) -> Result<(), SendError<T>> {
             self.0.send(message)
         }
