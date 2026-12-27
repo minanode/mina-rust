@@ -58,13 +58,9 @@ impl P2pConfig {
     }
 
     /// Whether `opts` can join the initial peers: it isn't one of them, nor
-    /// the node itself.
+    /// the node itself. A peer may be there at another address already.
     pub fn takes_initial_peer(&self, opts: &P2pConnectionOutgoingInitOpts) -> bool {
-        *opts.peer_id() != self.identity_pub_key.peer_id()
-            && self
-                .initial_peers
-                .iter()
-                .all(|peer| peer.peer_id() != opts.peer_id())
+        *opts.peer_id() != self.identity_pub_key.peer_id() && !self.initial_peers.contains(opts)
     }
 
     /// A sharing browser's dial to a browser that one of its seeds introduced.

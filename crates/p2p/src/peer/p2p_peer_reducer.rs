@@ -182,8 +182,16 @@ impl P2pPeerState {
                 let P2pConnectionOutgoingInitOpts::LibP2P(peer) = &opts else {
                     return Ok(());
                 };
-                // Discovery may have found it before, at another address.
-                if p2p_state.peers.contains_key(&peer.peer_id) {
+                // The node may know it already, at another address. One that
+                // answered as another peer id is left out, as in `Discovered`:
+                // `restore_seed_dial_opts` gives it back in time.
+                let stale = p2p_state.dial_backoff.is_stale(
+                    &peer.peer_id,
+                    opts.libp2p_socket_addr(),
+                    meta.time(),
+                    &p2p_state.dial_backoff_config(),
+                );
+                if p2p_state.peers.contains_key(&peer.peer_id) && !stale {
                     p2p_state.add_dial_address(peer.peer_id, opts.clone(), None);
                 }
                 #[cfg(feature = "p2p-libp2p")]

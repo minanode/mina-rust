@@ -323,8 +323,16 @@ impl P2pState {
         addresses.push(P2pDialAddress::new(opts.clone(), observed));
         if let Some(peer) = self.peers.get_mut(&peer_id) {
             let has_working = addresses.iter().any(|entry| entry.last_success.is_some());
+            // A connection being made is matched to the peer by its address
+            // (`peer_with_connection`), and so is its failure.
+            let dialling = matches!(
+                &peer.status,
+                P2pPeerStatus::Connecting(state @ P2pConnectionState::Outgoing(_))
+                    if !state.is_error()
+            );
             if peer.dial_opts.is_none()
                 || (!has_working
+                    && !dialling
                     && peer
                         .dial_opts
                         .as_ref()
