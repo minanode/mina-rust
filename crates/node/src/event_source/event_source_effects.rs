@@ -109,6 +109,9 @@ pub fn event_source_effects<S: Service>(store: &mut Store<S>, action: EventSourc
                         event: Event::P2p(*event),
                     });
                 }
+                P2pEvent::InitialPeerResolved(opts) => {
+                    store.dispatch(P2pPeerAction::InitialPeerResolved { opts });
+                }
                 #[cfg(not(feature = "p2p-libp2p"))]
                 P2pEvent::MioEvent(_) => {}
                 #[cfg(feature = "p2p-libp2p")]

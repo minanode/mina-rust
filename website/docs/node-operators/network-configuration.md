@@ -22,7 +22,13 @@ those seeds and the built-in ones. If it can't download the list within 5
 seconds, it dials the built-in ones alone. A genesis config of your own can name
 another list, as `daemon.peer_list_url`.
 
-Version 0.24.1 and earlier only have the built-in ones.
+The node looks up the names of its peers when it starts. If a name doesn't
+resolve, for example because the network isn't up yet, the node tries again
+until it does.
+
+Version 0.24.1 and earlier only have the built-in peers, and drop a peer whose
+name doesn't resolve at the start. If such a node started without a network,
+restart it once the network is up.
 
 The built-in peers are defined in the
 [`devnet::default_peers()`](https://o1-labs.github.io/mina-rust/api-docs/mina_core/network/devnet/fn.default_peers.html)

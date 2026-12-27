@@ -504,6 +504,7 @@ pub enum ActionKind {
     P2pNetworkYamuxPingStream,
     P2pPeerBestTipUpdate,
     P2pPeerDiscovered,
+    P2pPeerInitialPeerResolved,
     P2pPeerReady,
     P2pPeerReceiving,
     P2pPeerRemove,
@@ -885,7 +886,7 @@ pub enum ActionKind {
 }
 
 impl ActionKind {
-    pub const COUNT: u16 = 754;
+    pub const COUNT: u16 = 755;
 }
 
 impl std::fmt::Display for ActionKind {
@@ -1547,6 +1548,7 @@ impl ActionKindGet for P2pPeerAction {
             Self::Receiving { .. } => ActionKind::P2pPeerReceiving,
             Self::Remove { .. } => ActionKind::P2pPeerRemove,
             Self::Stale { .. } => ActionKind::P2pPeerStale,
+            Self::InitialPeerResolved { .. } => ActionKind::P2pPeerInitialPeerResolved,
         }
     }
 }

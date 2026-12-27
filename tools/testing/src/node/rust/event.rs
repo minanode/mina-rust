@@ -28,7 +28,7 @@ impl NonDeterministicEvent {
                     _ => return None,
                 },
                 P2pEvent::Channel(_) => return None,
-                P2pEvent::MioEvent(_) => return None,
+                P2pEvent::MioEvent(_) | P2pEvent::InitialPeerResolved(_) => return None,
                 // `unwrapped` has removed every permit wrapper.
                 P2pEvent::WithPermit { .. } => return None,
             },

@@ -176,6 +176,23 @@ impl P2pPeerState {
                 );
                 Ok(())
             }
+            P2pPeerAction::InitialPeerResolved { opts } => {
+                // As `P2pState::new` does with those that resolve at the start.
+                #[cfg(feature = "p2p-libp2p")]
+                if let crate::connection::outgoing::P2pConnectionOutgoingInitOpts::LibP2P(peer) =
+                    &opts
+                {
+                    let discovery = &mut p2p_state.network.scheduler.discovery_state;
+                    if let Some(discovery) = discovery {
+                        let (peer_id, addr) = peer.into();
+                        let entry = crate::P2pNetworkKadEntry::new(peer_id, vec![addr])
+                            .map_err(|e| e.to_string())?;
+                        let _ = discovery.routing_table.insert(entry);
+                    }
+                }
+                p2p_state.config.initial_peers.push(opts);
+                Ok(())
+            }
         }
     }
 }

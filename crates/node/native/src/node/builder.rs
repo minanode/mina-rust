@@ -17,6 +17,7 @@ use mina_core::{consensus::ConsensusConstants, constants::constraint_constants};
 use mina_node::{
     account::{AccountPublicKey, AccountSecretKey},
     daemon_json::Daemon,
+    event_source::P2pEvent,
     p2p::{
         channels::ChannelId, connection::outgoing::P2pConnectionOutgoingInitOpts,
         identity::SecretKey as P2pSecretKey, P2pLimits, P2pMeshsubConfig, P2pTimeouts, PeerId,
@@ -30,7 +31,7 @@ use mina_node::{
     BlockProducerConfig, GlobalConfig, LedgerConfig, P2pConfig, SnarkConfig, SnarkerConfig,
     SnarkerSetting, SnarkerStrategy, TransitionFrontierConfig,
 };
-use mina_node_common::{archive::config::ArchiveStorageOptions, p2p::TaskSpawner};
+use mina_node_common::{archive::config::ArchiveStorageOptions, p2p::TaskSpawner, EventSender};
 use mina_p2p_messages::v2::{NonZeroCurvePoint, ProtocolVersionStableV2};
 use rand::Rng;
 
@@ -594,15 +595,16 @@ impl NodeBuilder {
         self
     }
 
-    /// The initial peers but the node itself, with their names resolved. A node
-    /// given none dials the network's seeds: those of its online list, as the
-    /// OCaml node does, and the built-in ones, in case the list is of no use.
+    /// The initial peers but the node itself: those with an address, and those
+    /// whose name doesn't resolve yet. A node given none dials the network's
+    /// seeds: those of its online list, as the OCaml node does, and the
+    /// built-in ones, in case the list is of no use.
     fn peers_to_dial(
         &mut self,
         own_id: &PeerId,
         built_in: Vec<P2pConnectionOutgoingInitOpts>,
         timeout: Duration,
-    ) -> Vec<P2pConnectionOutgoingInitOpts> {
+    ) -> ResolvedAndNot {
         let mut peers = std::mem::take(&mut self.p2p.initial_peers);
         if peers.is_empty() && !self.p2p_is_seed {
             if !self.p2p_has_peer_list {
@@ -615,16 +617,7 @@ impl NodeBuilder {
             }
         }
         peers.retain(|opts| opts.peer_id() != own_id);
-        resolve_parallel(peers, |opts| match opts {
-            P2pConnectionOutgoingInitOpts::LibP2P(mut opts) => {
-                opts.host = opts.host.resolve()?;
-                Some(P2pConnectionOutgoingInitOpts::LibP2P(opts))
-            }
-            x => Some(x),
-        })
-        .into_iter()
-        .flatten()
-        .collect()
+        resolve_hosts(peers)
     }
 
     /// The seeds of the list that the genesis config names, or else of the
@@ -656,11 +649,15 @@ impl NodeBuilder {
         }
         let p2p_sec_key = self.p2p_sec_key.clone().unwrap_or_else(P2pSecretKey::rand);
         self.p2p_sec_key(p2p_sec_key.clone());
-        self.p2p.initial_peers = self.peers_to_dial(
+        let (peers, unresolved) = self.peers_to_dial(
             &p2p_sec_key.public_key().peer_id(),
             default_peers(),
             PEER_LIST_TIMEOUT,
         );
+        self.p2p.initial_peers = peers;
+        let events = self.service.event_sender().clone();
+        resolve_later(unresolved, RESOLVE_WAIT, resolve_hosts, events)
+            .context("starting the lookup of the peers' names")?;
 
         let srs = self
             .verifier_srs
@@ -805,8 +802,7 @@ fn download_peers(
             list.len() as u64 <= PEER_LIST_MAX_BYTES,
             "the list is too long"
         );
-        let peers = parse_peers(&*list)?;
-        Ok(peers.into_iter().map(|(_, peer)| peer).collect())
+        parse_peers(&*list)
     };
     // On a thread that is left behind when time is up: the client's own timeout
     // starts again with each read. The client also panics on a thread of an
@@ -832,20 +828,12 @@ fn peers_from_reader(
     peers: &mut Vec<P2pConnectionOutgoingInitOpts>,
     read: impl Read,
 ) -> anyhow::Result<()> {
-    let parsed = parse_peers(read)?;
-    let resolved = resolve_parallel(parsed, |(raw, opts)| (raw, opts.with_host_resolved()));
-    for (raw, opts) in resolved {
-        if let Some(opts) = opts {
-            peers.push(opts);
-        } else {
-            mina_core::warn!("Peer address name resolution failed, skipping: {:?}", raw);
-        }
-    }
+    peers.extend(parse_peers(read)?);
     Ok(())
 }
 
-/// The addresses in a list of one a line, each with its text.
-fn parse_peers(read: impl Read) -> anyhow::Result<Vec<(String, P2pConnectionOutgoingInitOpts)>> {
+/// The addresses in a list of one a line.
+fn parse_peers(read: impl Read) -> anyhow::Result<Vec<P2pConnectionOutgoingInitOpts>> {
     let reader = BufReader::new(read);
     let mut parsed = Vec::new();
     for line in reader.lines() {
@@ -855,11 +843,73 @@ fn parse_peers(read: impl Read) -> anyhow::Result<Vec<(String, P2pConnectionOutg
             continue;
         }
         match trimmed.parse::<P2pConnectionOutgoingInitOpts>() {
-            Ok(opts) => parsed.push((trimmed.to_owned(), opts)),
+            Ok(opts) => parsed.push(opts),
             Err(e) => mina_core::warn!("Peer address parse error: {:?}", e),
         }
     }
     Ok(parsed)
+}
+
+/// The wait before names that didn't resolve are looked up again. It doubles
+/// each time, up to `RESOLVE_WAIT_MAX`.
+const RESOLVE_WAIT: Duration = Duration::from_secs(5);
+const RESOLVE_WAIT_MAX: Duration = Duration::from_secs(60);
+
+/// The peers with their names resolved, and those whose name doesn't resolve.
+type ResolvedAndNot = (
+    Vec<P2pConnectionOutgoingInitOpts>,
+    Vec<P2pConnectionOutgoingInitOpts>,
+);
+
+fn resolve_hosts(peers: Vec<P2pConnectionOutgoingInitOpts>) -> ResolvedAndNot {
+    let mut resolved = Vec::new();
+    let mut unresolved = Vec::new();
+    for (peer, with_address) in
+        resolve_parallel(peers, |peer| (peer.clone(), peer.with_host_resolved()))
+    {
+        match with_address {
+            Some(peer) => resolved.push(peer),
+            None => unresolved.push(peer),
+        }
+    }
+    (resolved, unresolved)
+}
+
+/// Looks up the peers' names until each has resolved, and hands the peers to
+/// the node. None resolve when the node starts before the network is up, and
+/// without this the node would have no peer to dial until it is restarted.
+fn resolve_later(
+    mut peers: Vec<P2pConnectionOutgoingInitOpts>,
+    mut wait: Duration,
+    mut resolve: impl FnMut(Vec<P2pConnectionOutgoingInitOpts>) -> ResolvedAndNot + Send + 'static,
+    events: EventSender,
+) -> std::io::Result<()> {
+    if peers.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<_> = peers.iter().map(ToString::to_string).collect();
+    mina_core::warn!(
+        mina_core::log::system_time();
+        kind = "PeerNamesUnresolved",
+        summary = format!("trying again to look up {} peers' names: {}", names.len(), names.join(", ")),
+    );
+    std::thread::Builder::new()
+        .name("peer-names".to_owned())
+        .spawn(move || {
+            while !peers.is_empty() {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(RESOLVE_WAIT_MAX);
+                let (resolved, unresolved) = resolve(peers);
+                for peer in resolved {
+                    let event = P2pEvent::InitialPeerResolved(peer).into();
+                    if events.send(event).is_err() {
+                        return;
+                    }
+                }
+                peers = unresolved;
+            }
+        })?;
+    Ok(())
 }
 
 const MAX_PEER_RESOLVE_THREADS: usize = 16;
@@ -916,7 +966,7 @@ fn resolve_parallel<T: Send, R: Send, F: Fn(T) -> R + Sync>(items: Vec<T>, f: F)
 mod tests {
     use std::{io::Write, net::TcpListener, time::Instant};
 
-    use mina_node::config::DEVNET_CONFIG;
+    use mina_node::{config::DEVNET_CONFIG, event_source::Event};
 
     use super::*;
 
@@ -965,7 +1015,15 @@ mod tests {
 
     fn dialled(mut node: NodeBuilder) -> Vec<P2pConnectionOutgoingInitOpts> {
         let own_id = P2pSecretKey::deterministic(1).public_key().peer_id();
-        node.peers_to_dial(&own_id, vec![built_in()], Duration::from_secs(2))
+        let (peers, unresolved) =
+            node.peers_to_dial(&own_id, vec![built_in()], Duration::from_secs(2));
+        assert_eq!(unresolved, []);
+        peers
+    }
+
+    fn named(host: &str) -> P2pConnectionOutgoingInitOpts {
+        let peer = SEED.replace("/ip4/127.0.0.1", &format!("/dns4/{host}"));
+        peer.parse().unwrap()
     }
 
     #[test]
@@ -1024,12 +1082,45 @@ mod tests {
 
         // The node itself is never dialled.
         let url = list("200 OK", SEED);
-        let peers = node(&url).peers_to_dial(
+        let (peers, _) = node(&url).peers_to_dial(
             seed().peer_id(),
             vec![seed(), built_in()],
             Duration::from_secs(2),
         );
         assert_eq!(peers, [built_in()]);
+    }
+
+    #[test]
+    fn a_peer_whose_name_does_not_resolve_is_kept_for_later() {
+        let own_id = P2pSecretKey::deterministic(1).public_key().peer_id();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "{}\n{}", named("seed.invalid"), named("localhost")).unwrap();
+        let mut node = node("not a url");
+        node.initial_peers_from_file(file.path()).unwrap();
+        let peers = node.peers_to_dial(&own_id, vec![built_in()], Duration::from_secs(2));
+        assert_eq!(peers, (vec![seed()], vec![named("seed.invalid")]));
+    }
+
+    #[test]
+    fn names_are_looked_up_until_they_resolve() {
+        let (events, mut received) = mina_core::channels::mpsc::unbounded_channel();
+        // No network at first, and then one name that never resolves.
+        let mut rounds = 0;
+        let resolve = move |peers| {
+            rounds += 1;
+            match rounds {
+                ..=3 => (vec![], peers),
+                _ => resolve_hosts(peers),
+            }
+        };
+        let peers = vec![named("seed.invalid"), named("localhost")];
+        resolve_later(peers, Duration::from_millis(1), resolve, events).unwrap();
+        let Some(Event::P2p(P2pEvent::InitialPeerResolved(peer))) = received.blocking_recv() else {
+            panic!("not a resolved peer");
+        };
+        assert_eq!(peer, seed());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(received.is_empty());
     }
 
     #[test]

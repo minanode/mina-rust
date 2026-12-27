@@ -310,6 +310,34 @@ fn seed_only_timer_recovers_after_full_quarantine() {
     assert_eq!(s.0.ready_peers_iter().count(), 1);
 }
 
+/// A node that starts before the network is up has no initial peer until one's
+/// name resolves.
+#[test]
+fn a_seed_whose_name_resolves_later_is_dialled_as_a_seed() {
+    let mut s = state(&[]);
+    assert!(timer_dials(&mut s, 0).is_empty());
+
+    let day = 86_400;
+    let resolved = P2pPeerAction::InitialPeerResolved { opts: opts(1) };
+    assert!(resolved.is_enabled(&s.0, at(day)));
+    apply(&mut s, resolved.clone(), day);
+    assert!(s.0.is_seed(&peer(1)));
+    let key = mina_p2p::P2pNetworkKadKey::try_from(&peer(1)).unwrap();
+    assert!(kad(&mut s).routing_table.look_up(&key).is_some());
+    assert!(tick(&mut s, day).iter().any(|a| matches!(
+        a,
+        P2pAction::Network(mina_p2p::P2pNetworkAction::Kad(
+            mina_p2p::P2pNetworkKadAction::System(P2pNetworkKademliaAction::StartBootstrap { .. })
+        ))
+    )));
+    assert_eq!(timer_dials(&mut s, day), vec![peer(1)]);
+
+    // Each seed once, and never the node itself.
+    assert!(!resolved.is_enabled(&s.0, at(day)));
+    let own = P2pConnectionOutgoingInitOpts::LibP2P((s.0.my_id(), addr(2)).into());
+    assert!(!P2pPeerAction::InitialPeerResolved { opts: own }.is_enabled(&s.0, at(day)));
+}
+
 fn outage() -> State {
     let mut s = state(&[1, 2, 3]);
     for n in 1..=3 {
