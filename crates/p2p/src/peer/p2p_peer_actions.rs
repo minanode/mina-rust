@@ -35,8 +35,9 @@ pub enum P2pPeerAction {
         addr: SocketAddr,
         answered_by: PeerId,
     },
-    /// The name of an initial peer, which didn't resolve at the start, has. It
-    /// may come before p2p is initialized.
+    /// The name of an initial peer has resolved, after the start.
+    ///
+    /// It may come before p2p is initialized.
     #[action_event(level = info, fields(display(opts)))]
     InitialPeerResolved { opts: P2pConnectionOutgoingInitOpts },
 }
