@@ -59,6 +59,7 @@ impl Event {
                 P2pChannelEvent::Closed(..) => "P2pChannelClosed",
             },
             Self::P2p(P2pEvent::MioEvent(_)) => "P2pMio",
+            Self::P2p(P2pEvent::InitialPeerResolved(_)) => "P2pInitialPeerResolved",
             Self::Ledger(LedgerEvent::Verification(_)) => "LedgerVerification",
             Self::Ledger(LedgerEvent::Write(_)) => "LedgerWrite",
             Self::Ledger(LedgerEvent::Read(..)) => "LedgerRead",

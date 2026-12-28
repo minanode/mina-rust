@@ -98,7 +98,7 @@ class Run:
                    "--libp2p-port", str(args.p2p),
                    "--genesis-config" if args.compact else "--config", str(args.config),
                    "--chain-id", args.chain, "--peer-list-url",
-                   f"https://storage.googleapis.com/seed-lists/{args.network}_seeds.txt",
+                   f"https://bootnodes.minaprotocol.com/networks/{args.network}.txt",
                    "--disable-filesystem-logging", "--frontier-store",
                    "--frontier-store-dir", str(store.parent.parent),
                    "--checkpoint-interval", str(args.checkpoint_interval)] + args.node_arg

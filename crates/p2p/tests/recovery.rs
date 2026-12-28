@@ -310,6 +310,168 @@ fn seed_only_timer_recovers_after_full_quarantine() {
     assert_eq!(s.0.ready_peers_iter().count(), 1);
 }
 
+/// A node that starts before the network is up has no initial peer until one's
+/// name resolves.
+#[test]
+fn a_seed_whose_name_resolves_later_is_dialled_as_a_seed() {
+    let mut s = state(&[]);
+    assert!(timer_dials(&mut s, 0).is_empty());
+
+    let day = 86_400;
+    resolved(&mut s, 1, day);
+    assert!(s.0.is_seed(&peer(1)));
+    let key = mina_p2p::P2pNetworkKadKey::try_from(&peer(1)).unwrap();
+    assert!(kad(&mut s).routing_table.look_up(&key).is_some());
+    assert!(tick(&mut s, day).iter().any(|a| matches!(
+        a,
+        P2pAction::Network(mina_p2p::P2pNetworkAction::Kad(
+            mina_p2p::P2pNetworkKadAction::System(P2pNetworkKademliaAction::StartBootstrap { .. })
+        ))
+    )));
+    assert_eq!(timer_dials(&mut s, day), vec![peer(1)]);
+
+    // Each seed once, and never the node itself.
+    let again = P2pPeerAction::InitialPeerResolved { opts: opts(1) };
+    assert!(!again.is_enabled(&s.0, at(day)));
+    let own = P2pConnectionOutgoingInitOpts::LibP2P((s.0.my_id(), addr(2)).into());
+    assert!(!P2pPeerAction::InitialPeerResolved { opts: own }.is_enabled(&s.0, at(day)));
+}
+
+/// A seed's name resolves: the action, and the routing table update after it.
+fn resolved(s: &mut State, n: u8, t: u64) {
+    let action = P2pPeerAction::InitialPeerResolved { opts: opts(n) };
+    assert!(action.is_enabled(&s.0, at(t)));
+    let updates = apply_traced(s, action, t);
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    for update in updates {
+        assert!(update.is_enabled(&s.0, at(t)));
+        apply(s, update, t);
+    }
+}
+
+#[test]
+fn a_seed_discovered_before_its_name_resolves_gets_the_address_of_the_name() {
+    // Another peer told us an address where the seed isn't.
+    let mut s = state(&[]);
+    let elsewhere = P2pConnectionOutgoingInitOpts::LibP2P((peer(1), addr(9)).into());
+    let discovered = P2pPeerAction::Discovered {
+        peer_id: peer(1),
+        dial_opts: Some(elsewhere),
+    };
+    apply(&mut s, discovered, 0);
+    assert!(!s.0.dial_address_known(&peer(1), &opts(1)));
+    resolved(&mut s, 1, 1);
+    assert!(s.0.dial_address_known(&peer(1), &opts(1)));
+
+    // Another peer id answered at the address of the name: it isn't a place
+    // to look for this one, for now.
+    for known in [false, true] {
+        let mut s = state(&[]);
+        if known {
+            let discovered = P2pPeerAction::Discovered {
+                peer_id: peer(1),
+                dial_opts: None,
+            };
+            apply(&mut s, discovered, 0);
+        }
+        let stale = P2pPeerAction::Stale {
+            peer_id: peer(1),
+            addr: addr(1),
+            answered_by: peer(2),
+        };
+        apply(&mut s, stale, 0);
+        resolved(&mut s, 1, 1);
+        let key = mina_p2p::P2pNetworkKadKey::try_from(&peer(1)).unwrap();
+        assert!(kad(&mut s).routing_table.look_up(&key).is_none());
+        // Nor does a connection to that address belong to this one.
+        let connection = mina_p2p::ConnectionAddr {
+            sock_addr: addr(1),
+            incoming: false,
+        };
+        assert!(s.0.peer_with_connection(connection).is_none());
+        assert!(timer_dials(&mut s, 1).is_empty());
+        assert_eq!(timer_dials(&mut s, 3601), vec![peer(1)]);
+    }
+}
+
+/// The dial's failure is matched to the peer by the address that was dialled.
+#[test]
+fn an_address_that_comes_during_a_dial_waits_for_its_end() {
+    let private = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 9), 8302));
+    let public = SocketAddr::from((Ipv4Addr::new(93, 184, 215, 14), 8302));
+    let at_addr = |addr| P2pConnectionOutgoingInitOpts::LibP2P((peer(1), addr).into());
+    let dial_opts = Some(at_addr(public));
+    for action in [
+        P2pPeerAction::InitialPeerResolved {
+            opts: at_addr(public),
+        },
+        P2pPeerAction::Discovered {
+            peer_id: peer(1),
+            dial_opts,
+        },
+    ] {
+        let mut s = state(&[]);
+        let init = P2pConnectionOutgoingAction::Init {
+            opts: at_addr(private),
+            rpc_id: None,
+            on_success: None,
+        };
+        apply(&mut s, init, 0);
+        apply(&mut s, action, 1);
+        assert!(s.0.dial_address_known(&peer(1), &at_addr(public)));
+
+        let connection = mina_p2p::ConnectionAddr {
+            sock_addr: private,
+            incoming: false,
+        };
+        let failed = P2pNetworkSchedulerAction::OutgoingDidConnect {
+            addr: connection,
+            result: Err("refused".to_owned()),
+        };
+        let failure = apply_traced(&mut s, failed, 2);
+        assert!(has(&failure, "FinalizeError"), "{failure:?}");
+        let error = P2pConnectionOutgoingAction::Error {
+            peer_id: peer(1),
+            error: P2pConnectionOutgoingError::FinalizeError("refused".to_owned()),
+        };
+        apply(&mut s, error, 2);
+        // The next dial goes to the address that wasn't tried.
+        let next = s.0.reconnect_candidates(at(600)).next();
+        assert_eq!(next, Some(&at_addr(public)));
+    }
+}
+
+#[test]
+fn a_seed_with_an_address_and_a_name_is_dialled_at_both() {
+    let name = P2pConnectionOutgoingInitOpts::LibP2P((peer(1), addr(9)).into());
+    // The name resolves before the first dial, or after it.
+    for before in [true, false] {
+        let mut s = state(&[1]);
+        let resolve = |s: &mut State, t| {
+            let action = P2pPeerAction::InitialPeerResolved { opts: name.clone() };
+            assert!(action.is_enabled(&s.0, at(t)));
+            apply(s, action.clone(), t);
+            assert!(!action.is_enabled(&s.0, at(t)));
+            assert_eq!(s.0.config.initial_peers, [opts(1), name.clone()]);
+        };
+        if before {
+            resolve(&mut s, 0);
+        }
+        assert_eq!(timer_dials(&mut s, 0), vec![peer(1)]);
+        assert_eq!(s.0.peers[&peer(1)].dial_opts, Some(opts(1)));
+        let error = P2pConnectionOutgoingAction::Error {
+            peer_id: peer(1),
+            error: P2pConnectionOutgoingError::FinalizeError("refused".to_owned()),
+        };
+        apply(&mut s, error, 1);
+        if !before {
+            resolve(&mut s, 5);
+        }
+        let next = s.0.reconnect_candidates(at(600)).next();
+        assert_eq!(next, Some(&name));
+    }
+}
+
 fn outage() -> State {
     let mut s = state(&[1, 2, 3]);
     for n in 1..=3 {

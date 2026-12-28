@@ -55,7 +55,7 @@ mina node [OPTIONS] [COMMAND]
 
 A peer to connect to at startup, as a multiaddr. Repeat it for more peers.
 
-The format is `/ip4/<address>/tcp/<port>/p2p/<peer id>`, with `/ip6/` or `/dns4/` in place of `/ip4/` for other addresses. Peers given here, or by `--peer-list-file` or `--peer-list-url`, replace the network's default peers.
+The format is `/ip4/<address>/tcp/<port>/p2p/<peer id>`, with `/ip6/` or `/dns4/` in place of `/ip4/` for other addresses. Peers given here, or by `--peer-list-file` or `--peer-list-url`, replace the network's default peers: the seeds in its online list and the built-in ones. A genesis config can name another list, as `daemon.peer_list_url`.
 
 Alias: `--peer`.
 
@@ -63,7 +63,7 @@ Alias: `--peer`.
 
 A file of peers to connect to at startup, one multiaddr per line.
 
-Empty lines are skipped. Lines that don't parse are logged and skipped.
+Empty lines are skipped. Lines that don't parse are logged and skipped. If no peer is left, the node dials the built-in seeds.
 
 Environment: `MINA_PEER_LIST_FILE`.
 

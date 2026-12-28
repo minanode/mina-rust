@@ -15,7 +15,7 @@ use crate::{
         transaction::TransactionPropagationChannelMsg,
         ChannelId, ChannelMsg, MsgId,
     },
-    connection::P2pConnectionResponse,
+    connection::{outgoing::P2pConnectionOutgoingInitOpts, P2pConnectionResponse},
     webrtc::ConnectionAuthEncrypted,
     ConnectionAddr, PeerId,
 };
@@ -31,6 +31,9 @@ pub enum P2pEvent {
         #[serde(skip)]
         permit: Option<std::sync::Arc<crate::webrtc::queue::Reservation>>,
     },
+    /// The name of an initial peer, which didn't resolve at the start, has.
+    #[from(ignore)]
+    InitialPeerResolved(P2pConnectionOutgoingInitOpts),
 }
 
 impl P2pEvent {
@@ -113,6 +116,7 @@ impl fmt::Display for P2pEvent {
             Self::Channel(v) => v.fmt(f),
             Self::MioEvent(v) => v.fmt(f),
             Self::WithPermit { event, .. } => event.fmt(f),
+            Self::InitialPeerResolved(peer) => write!(f, "InitialPeerResolved, {peer}"),
         }
     }
 }

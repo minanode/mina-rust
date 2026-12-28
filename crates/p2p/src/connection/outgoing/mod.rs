@@ -600,8 +600,10 @@ impl FromStr for P2pConnectionOutgoingInitOpts {
 
         // Fallback: try legacy WebRTC format (/{peer_id}/{signaling_method}/...)
         // This format is deprecated; prefer multiaddr format instead.
-        let id_end_index = s[1..]
-            .find('/')
+        // The first character may be longer than a byte.
+        let id_end_index = s
+            .get(1..)
+            .and_then(|rest| rest.find('/'))
             .map(|i| i + 1)
             .filter(|i| s.len() > *i)
             .ok_or(P2pConnectionOutgoingInitOptsParseError::NotEnoughArgs)?;
@@ -1114,6 +1116,15 @@ mod tests {
                 assert_eq!(libp2p_opts.port, 10003);
             }
             x => panic!("Expected LibP2P variant, got {x:?}"),
+        }
+    }
+
+    /// A list saved with a byte order mark starts like the first of these.
+    #[test]
+    fn an_address_may_start_with_any_character() {
+        for start in ["\u{feff}/ip4/127.0.0.1/tcp/1/p2p/", "\u{e9}/", "\u{e9}"] {
+            let address = format!("{start}{TEST_PEER_ID_LIBP2P}");
+            assert!(address.parse::<P2pConnectionOutgoingInitOpts>().is_err());
         }
     }
 

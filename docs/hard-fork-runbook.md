@@ -112,10 +112,10 @@ Audit these code and asset locations for each release:
   relay settings, seeds and frontend network labels: release them together.
 
 `daemon` currently supplies the pool size and stop slots, not OCaml's entire set
-of fee/zkApp limits. Its peer-list URL is preserved, but startup still uses the
-CLI `--peer-list-url` option. The chain-id reducer still uses the compiled
-pool-size input. If a fork changes those limits, port and test the consumers as
-well; do not rely on an otherwise ignored JSON field.
+of fee/zkApp limits. Startup reads the seeds from its peer-list URL, unless
+peers are given on the command line. The chain-id reducer still uses the
+compiled pool-size input. If a fork changes those limits, port and test the
+consumers as well; do not rely on an otherwise ignored JSON field.
 
 ## Read values from OCaml, not from Rust output
 

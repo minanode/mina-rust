@@ -45,10 +45,9 @@ const QUERY_ID: u64 = 1;
 
 const MAINNET_CHAIN_ID: &str = "0718f61ab88f9d0fa643ff4dc3a3d5998dd6d51a6008b2b0339b0dbb26133886";
 const MAINNET_SEEDS: &[&str] = &[
-    "/dns4/seed-1.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWCa1d7G3SkRxy846qTvdAFX69NnoYZ32orWVLqJcDVGHW",
-    "/dns4/seed-4.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWEdBiTUQqxp3jeuWaZkwiSNcFxC6d6Tdq7u2Lf2ZD2Q6X",
+    "/dns4/seed-1.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWJPpzTxxYaWThidUPkGqyrD1E1kjx48pbqdnUbpQZFczy",
+    "/dns4/seed-4.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWG3xHqa1J4spNkkDk4yS3VmUiCA2pxM4xHyEeKccNcGfK",
     "/dns4/mina-mainnet-seed.staketab.com/tcp/10003/p2p/12D3KooWSDTiXcdBVpN12ZqXJ49qCFp8zB1NnovuhZu6A28GLF1J",
-    "/dns4/seed.minaexplorer.com/tcp/8302/p2p/12D3KooWR7coZtrMHvsgsfiWq2GESYypac3i29LFGp6EpbtjxBiJ",
 ];
 
 #[derive(Parser)]

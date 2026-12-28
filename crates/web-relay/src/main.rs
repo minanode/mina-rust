@@ -42,22 +42,20 @@ struct Network {
 
 /// Mesa networks. Chain ids from `mina internal chain-id` (4.0.2) and, for
 /// mainnet, `daemonStatus.chainId` of a live node; seeds from
-/// `storage.googleapis.com/seed-lists/<network>_seeds.txt`.
+/// `https://bootnodes.minaprotocol.com/networks/<network>.txt`.
 const NETWORKS: &[Network] = &[
     Network {
         name: "mainnet",
         chain_id: "0718f61ab88f9d0fa643ff4dc3a3d5998dd6d51a6008b2b0339b0dbb26133886",
         seeds: &[
             "/dns4/mina-mainnet-seed.staketab.com/tcp/10003/p2p/12D3KooWSDTiXcdBVpN12ZqXJ49qCFp8zB1NnovuhZu6A28GLF1J",
-            "/dns4/mina-seed.bitcat365.com/tcp/10001/p2p/12D3KooWQzozNTDKL7MqUh6Nh11GMA4pQhRCAsNTRWxCAzAi4VbE",
-            "/dns4/production-mainnet-libp2p.minaprotocol.network/tcp/10000/p2p/12D3KooWPywsM191KGGNVGiNqN35nyyJg4W2BhhYukF6hP9YBR8q",
-            "/dns4/seed-1.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWCa1d7G3SkRxy846qTvdAFX69NnoYZ32orWVLqJcDVGHW",
-            "/dns4/seed-2.mainnet.gcp.o1test.net/tcp/32002/p2p/12D3KooWK4NfthViCTyLgVQa1WvqDC1NccVxGruCXCZUt3GqvFvn",
-            "/dns4/seed-3.mainnet.gcp.o1test.net/tcp/32003/p2p/12D3KooWNofeYVAJXA3WGg2qCDhs3GEe71kTmKpFQXRbZmCz1Vr7",
-            "/dns4/seed-4.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWEdBiTUQqxp3jeuWaZkwiSNcFxC6d6Tdq7u2Lf2ZD2Q6X",
-            "/dns4/seed-5.mainnet.gcp.o1test.net/tcp/32005/p2p/12D3KooWL1DJTigSwuKQRfQE3p7puFUqfbHjXbZJ9YBWtMNpr3GU",
-            "/dns4/seed-6.mainnet.gcp.o1test.net/tcp/32006/p2p/12D3KooWHGx4u32n42ub7dJNxAcAhwiA1WDq1Zsjn3k7RsS11pE8",
-            "/dns4/seed.minaexplorer.com/tcp/8302/p2p/12D3KooWR7coZtrMHvsgsfiWq2GESYypac3i29LFGp6EpbtjxBiJ",
+            "/dns4/mina-seed.bitcat.network/tcp/10001/p2p/12D3KooWQzozNTDKL7MqUh6Nh11GMA4pQhRCAsNTRWxCAzAi4VbE",
+            "/dns4/seed-1.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWJPpzTxxYaWThidUPkGqyrD1E1kjx48pbqdnUbpQZFczy",
+            "/dns4/seed-2.mainnet.gcp.o1test.net/tcp/32002/p2p/12D3KooWSYD3dMCDvxD35N3tVBrFb1rqwCcDSJEdZyZSJbSNnjYo",
+            "/dns4/seed-3.mainnet.gcp.o1test.net/tcp/32003/p2p/12D3KooWC8gniu1zHQyhPUqVSXWBg12csjBnPPFK8cTfaF4aizh6",
+            "/dns4/seed-4.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWG3xHqa1J4spNkkDk4yS3VmUiCA2pxM4xHyEeKccNcGfK",
+            "/dns4/seed-5.mainnet.gcp.o1test.net/tcp/32005/p2p/12D3KooWDdefyGobrv78TM97KFKw8m21nzKtcFhBsEjLb9wxcAVC",
+            "/dns4/seed-6.mainnet.gcp.o1test.net/tcp/32006/p2p/12D3KooWSjWwzwQNQ9i7WKxE4NJfwCguNwhfJ7ec3YUx3FCtXkKa",
             "/dns4/seed.minataur.net/tcp/8302/p2p/12D3KooWNyExDzG8T1BYXHpXQS66kaw3zi6qi5Pg9KD3GEyHW5FF",
             "/dns4/seed.piconbello.com/tcp/10001/p2p/12D3KooWRFac2AztcTeen2DYNwnTrmVBvwNDsRiFpDVdTkwdFAHP",
         ],

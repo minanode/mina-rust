@@ -2,7 +2,8 @@ use mina_core::{bug_condition, Substate};
 use redux::{ActionWithMeta, Timestamp};
 
 use crate::{
-    channels::rpc::peer_rpc_limit, P2pPeerState, P2pPeerStatus, P2pPeerStatusReady, P2pState,
+    channels::rpc::peer_rpc_limit, connection::outgoing::P2pConnectionOutgoingInitOpts,
+    P2pPeerState, P2pPeerStatus, P2pPeerStatusReady, P2pState,
 };
 
 use super::P2pPeerAction;
@@ -174,6 +175,36 @@ impl P2pPeerState {
                     answered_by = display(answered_by),
                     removed_from_routing_table = removed_from_routing_table,
                 );
+                Ok(())
+            }
+            P2pPeerAction::InitialPeerResolved { opts } => {
+                p2p_state.config.initial_peers.push(opts.clone());
+                let P2pConnectionOutgoingInitOpts::LibP2P(peer) = &opts else {
+                    return Ok(());
+                };
+                // The node may know it already, at another libp2p address. One
+                // that answered as another peer id is left out, as in
+                // `Discovered`: `restore_seed_dial_opts` gives it back in time.
+                let stale = p2p_state.dial_backoff.is_stale(
+                    &peer.peer_id,
+                    opts.libp2p_socket_addr(),
+                    meta.time(),
+                    &p2p_state.dial_backoff_config(),
+                );
+                let known = p2p_state.peers.get(&peer.peer_id);
+                if known.is_some_and(|known| known.is_libp2p) && !stale {
+                    p2p_state.add_dial_address(peer.peer_id, opts.clone(), None);
+                }
+                #[cfg(feature = "p2p-libp2p")]
+                {
+                    let (peer_id, addr) = peer.into();
+                    state_context.into_dispatcher().push(
+                        crate::P2pNetworkKademliaAction::UpdateRoutingTable {
+                            peer_id,
+                            addrs: vec![addr],
+                        },
+                    );
+                }
                 Ok(())
             }
         }

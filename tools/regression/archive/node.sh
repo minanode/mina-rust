@@ -13,5 +13,5 @@ exec "$(dirname "$0")/../lock.sh" node --log "$E2E/node.log" -- \
 	"${MINA:?set MINA to the mina binary}" --network mainnet node -d "$E2E/home" \
 	-p "$http" --libp2p-port "$p2p" \
 	--genesis-config "${MINA_GENESIS_CONFIG:?set MINA_GENESIS_CONFIG (mesa-mainnet-without-ledgers.json)}" \
-	--peer-list-url https://storage.googleapis.com/seed-lists/mainnet_seeds.txt \
+	--peer-list-url https://bootnodes.minaprotocol.com/networks/mainnet.txt \
 	--disable-filesystem-logging --archive-archiver-process "$@"

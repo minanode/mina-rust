@@ -323,8 +323,16 @@ impl P2pState {
         addresses.push(P2pDialAddress::new(opts.clone(), observed));
         if let Some(peer) = self.peers.get_mut(&peer_id) {
             let has_working = addresses.iter().any(|entry| entry.last_success.is_some());
+            // A connection being made is matched to the peer by its address
+            // (`peer_with_connection`), and so is its failure.
+            let dialling = matches!(
+                &peer.status,
+                P2pPeerStatus::Connecting(state @ P2pConnectionState::Outgoing(_))
+                    if !state.is_error()
+            );
             if peer.dial_opts.is_none()
                 || (!has_working
+                    && !dialling
                     && peer
                         .dial_opts
                         .as_ref()
@@ -623,6 +631,23 @@ impl P2pState {
         }
         let peer_id = *opts.peer_id();
         self.add_dial_address(peer_id, opts.clone(), None);
+        // A seed may be configured at several addresses. The next dial tries
+        // another one if this fails.
+        let config = self.dial_backoff_config();
+        let others: Vec<_> = self
+            .config
+            .initial_peers
+            .iter()
+            .filter(|other| *other.peer_id() == peer_id && *other != opts)
+            .filter(|other| {
+                let addr = other.libp2p_socket_addr();
+                !self.dial_backoff.is_stale(&peer_id, addr, now, &config)
+            })
+            .cloned()
+            .collect();
+        for other in others {
+            self.add_dial_address(peer_id, other, None);
+        }
         let addr = opts.libp2p_socket_addr();
         let redial = self.dial_backoff.is_redial(&peer_id, addr);
         let failures = self.dial_backoff.peer(&peer_id).map_or(0, |e| e.failures);

@@ -10,5 +10,5 @@ mkdir -p "$RUN/data"
 tools/regression/lock.sh node -- target/release/mina node --network "$NETWORK" \
     --work-dir "$RUN/data" --port "$HTTP" --libp2p-port "$P2P" \
     --genesis-config "$PWD/genesis_ledgers/mesa-$NETWORK-without-ledgers.json" \
-    --peer-list-url "https://storage.googleapis.com/seed-lists/${NETWORK}_seeds.txt" \
+    --peer-list-url "https://bootnodes.minaprotocol.com/networks/${NETWORK}.txt" \
     --disable-filesystem-logging 2>&1 | tee "$RUN/node.log"

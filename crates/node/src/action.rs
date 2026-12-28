@@ -122,6 +122,7 @@ impl redux::EnablingCondition<crate::State> for Action {
             Action::EventSource(a) => a.is_enabled(state, time),
             Action::P2p(a) => match a {
                 P2pAction::Initialization(a) => a.is_enabled(state, time),
+                P2pAction::Peer(a) => a.is_enabled(state, time),
                 other => state
                     .p2p
                     .ready()

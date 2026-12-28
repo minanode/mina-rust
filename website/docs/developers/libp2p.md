@@ -253,18 +253,18 @@ Peer addresses are written in a convention known as _Multiaddress_, which is a
 universal method of specifying various kinds of addresses.
 
 For example, let's look at one of the addresses from the
-[Mina Protocol peer list](https://storage.googleapis.com/mina-seed-lists/mainnet_seeds.txt):
+[Mina Protocol peer list](https://bootnodes.minaprotocol.com/networks/mainnet.txt):
 
 ```
-/dns4/seed-1.mainnet.o1test.net/tcp/10000/p2p/12D3KooWCa1d7G3SkRxy846qTvdAFX69NnoYZ32orWVLqJcDVGHW
+/dns4/seed-1.mainnet.gcp.o1test.net/tcp/10003/p2p/12D3KooWJPpzTxxYaWThidUPkGqyrD1E1kjx48pbqdnUbpQZFczy
 ```
 
 Breaking down this address:
 
-- `/dns4/seed-1.mainnet.o1test.net/` - States that the domain name is resolvable
-  only to IPv4 addresses
-- `tcp/10000` - Tells us we want to send TCP packets to port 10000
-- `p2p/12D3KooWCa1d7G3SkRxy846qTvdAFX69NnoYZ32orWVLqJcDVGHW` - Informs us of the
+- `/dns4/seed-1.mainnet.gcp.o1test.net/` - States that the domain name is
+  resolvable only to IPv4 addresses
+- `tcp/10003` - Tells us we want to send TCP packets to port 10003
+- `p2p/12D3KooWJPpzTxxYaWThidUPkGqyrD1E1kjx48pbqdnUbpQZFczy` - Informs us of the
   hash of the peer's public key, which allows us to encrypt communication with
   said peer
 

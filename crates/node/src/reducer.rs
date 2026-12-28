@@ -1,4 +1,6 @@
-use crate::p2p::{P2pAction, P2pEffectfulAction, P2pInitializeAction, P2pState};
+use crate::p2p::{
+    peer::P2pPeerAction, P2pAction, P2pEffectfulAction, P2pInitializeAction, P2pState,
+};
 use mina_core::{bug_condition, error, Substate};
 
 use crate::{
@@ -66,9 +68,14 @@ pub fn reducer(
                 dispatcher.push(P2pEffectfulAction::Initialize);
             }
             p2p_action => match &mut state.p2p {
-                P2p::Pending(_) => {
-                    error!(meta.time(); summary = "p2p is not initialized", action = debug(p2p_action))
-                }
+                P2p::Pending(config) => match p2p_action {
+                    P2pAction::Peer(P2pPeerAction::InitialPeerResolved { opts }) => {
+                        config.initial_peers.push(opts.clone());
+                    }
+                    p2p_action => {
+                        error!(meta.time(); summary = "p2p is not initialized", action = debug(p2p_action))
+                    }
+                },
                 P2p::Ready(_) => {
                     let time = meta.time();
                     let result = crate::p2p::P2pState::reducer(

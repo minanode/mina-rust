@@ -57,6 +57,12 @@ impl P2pConfig {
         !self.seed_only || self.initial_peers.contains(opts) || self.sharing_dial(opts)
     }
 
+    /// Whether `opts` can join the initial peers: it isn't one of them, nor
+    /// the node itself. A peer may be there at another address already.
+    pub fn takes_initial_peer(&self, opts: &P2pConnectionOutgoingInitOpts) -> bool {
+        *opts.peer_id() != self.identity_pub_key.peer_id() && !self.initial_peers.contains(opts)
+    }
+
     /// A sharing browser's dial to a browser that one of its seeds introduced.
     fn sharing_dial(&self, opts: &P2pConnectionOutgoingInitOpts) -> bool {
         let is_seed = |id: &crate::PeerId| self.initial_peers.iter().any(|s| s.peer_id() == id);

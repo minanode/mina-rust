@@ -35,6 +35,11 @@ pub enum P2pPeerAction {
         addr: SocketAddr,
         answered_by: PeerId,
     },
+    /// The name of an initial peer has resolved, after the start.
+    ///
+    /// It may come before p2p is initialized.
+    #[action_event(level = info, fields(display(opts)))]
+    InitialPeerResolved { opts: P2pConnectionOutgoingInitOpts },
 }
 
 impl P2pPeerAction {
@@ -46,6 +51,7 @@ impl P2pPeerAction {
             Self::Receiving { peer_id } => peer_id,
             Self::Remove { peer_id } => peer_id,
             Self::Stale { peer_id, .. } => peer_id,
+            Self::InitialPeerResolved { opts } => opts.peer_id(),
         }
     }
 }
@@ -97,6 +103,7 @@ impl redux::EnablingCondition<P2pState> for P2pPeerAction {
                 answered_by,
                 ..
             } => peer_id != answered_by,
+            P2pPeerAction::InitialPeerResolved { opts } => state.config.takes_initial_peer(opts),
         }
     }
 }

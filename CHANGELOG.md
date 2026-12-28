@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Node**: a node that is given no peers downloads its network's list of seeds
+  when it starts, as the OCaml node does. It dials those seeds and the built-in
+  ones. After 5 seconds without the list, it dials the built-in ones alone. A
+  genesis config can name another list, as `daemon.peer_list_url`
+  ([#85](https://github.com/minanode/mina-rust/pull/85))
+
+### Fixed
+
+- **Node**: the built-in mainnet seeds are those of the official list again. Six
+  had changed their peer IDs, so a new node found few peers
+  ([#85](https://github.com/minanode/mina-rust/pull/85))
+- **Node**: a peer list with an address that starts with a character longer than
+  a byte, such as a byte order mark, no longer makes the node panic. The address
+  is skipped
+  ([#85](https://github.com/minanode/mina-rust/pull/85))
+
 ## [0.24.1] - 2026-12-15
 
 0.24.1 fixes the count of blocks on top that a block producer shows for its own

@@ -48,7 +48,7 @@ date -u +%FT%T.%NZ >"$OUT/start"
 setsid nohup "$BIN" --network mainnet node \
     -d "$OUT/home" \
     --genesis-config "$GENESIS" \
-    --peer-list-url https://storage.googleapis.com/seed-lists/mainnet_seeds.txt \
+    --peer-list-url https://bootnodes.minaprotocol.com/networks/mainnet.txt \
     -p "$HTTP" --libp2p-port "$P2P" \
     --disable-filesystem-logging --verbosity debug \
     >"$OUT/node.log" 2>&1 </dev/null &
