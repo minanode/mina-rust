@@ -16,6 +16,17 @@ const MAX_HISTORY: usize = 2048;
 pub const MAX_SAVED_ATTEMPTS: usize = 512;
 /// Epochs whose evaluation stats are kept across restarts, the newest.
 pub const MAX_SAVED_EPOCHS: usize = 16;
+/// Blocks on top of a block before the dashboard calls it confirmed: Mina's
+/// recommended wait for a payment.
+/// <https://docs.minaprotocol.com/mina-protocol/lifecycle-of-a-payment>
+const CONFIRMED_DEPTH: u32 = 15;
+
+/// A change of step is worth a save: confirmed, then depth k, or back below
+/// either in a reorg. The depths between are not, as each would be a write for
+/// each new best tip.
+fn depth_step(depth: u32, k: u32) -> u8 {
+    u8::from(depth >= CONFIRMED_DEPTH) + u8::from(depth >= k)
+}
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct BlockProducerStats {
@@ -23,13 +34,18 @@ pub struct BlockProducerStats {
     pub vrf_evaluator: BTreeMap<u32, VrfEvaluatorStats>,
     pub blocks_produced: u64,
     pub blocks_failed: u64,
-    /// Save on status changes, when a canonical block reaches depth k,
-    /// and when an epoch's evaluation starts.
+    /// Save on status changes, when a block in the chain is confirmed and
+    /// when it reaches depth k, and when an epoch's evaluation starts.
     #[serde(default)]
     revision: u64,
     /// Only schedules from a previous run may expire without a producer action.
     #[serde(skip)]
     restored_schedules: BTreeSet<u32>,
+    /// The latest attempt's block, once this node made it its sync target. A
+    /// block with the same hash can also come from another node that has our
+    /// key, and the hash alone does not tell the two apart.
+    #[serde(skip)]
+    injected: Option<BlockHash>,
 }
 
 /// What the node keeps of its block production across restarts, in its
@@ -111,6 +127,12 @@ pub enum BlockProductionStatus {
     },
     Discarded {
         discard_reason: BlockProducerWonSlotDiscardReason,
+        /// Set while a block with the attempt's state hash is in the best
+        /// chain all the same: the blocks on top of it when last seen. Another
+        /// node with the same key makes that block from the same parent and
+        /// transactions. It does not say that this node sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matching_block_confirmations: Option<u32>,
     },
 }
 
@@ -168,11 +190,12 @@ impl Default for VrfEvaluatorStats {
 }
 
 impl BlockProducerStats {
-    fn latest_attempt_block_hash_matches(&self, hash: &BlockHash) -> bool {
+    /// The status of the latest attempt, if `hash` is its block's.
+    fn latest_attempt_status(&self, hash: &BlockHash) -> Option<&BlockProductionStatus> {
         self.attempts
             .back()
-            .and_then(|v| v.block.as_ref())
-            .is_some_and(|b| &b.hash == hash)
+            .filter(|v| v.block.as_ref().is_some_and(|b| &b.hash == hash))
+            .map(|v| &v.status)
     }
 
     pub fn collect_attempts(&self) -> Vec<BlockProductionAttempt> {
@@ -289,14 +312,15 @@ impl BlockProducerStats {
         chain: &[AppliedBlock],
         retired: &[ArcBlockWithHash],
     ) {
+        self.committed(time, chain);
+
         let (best_tip, chain) = chain.split_last().unwrap();
         let root_block = chain.first().unwrap_or(best_tip);
         let k = best_tip.constants().k.as_u32();
+        let step = |depth: u32| depth_step(depth, k);
         let oldest = retired
             .first()
             .unwrap_or_else(|| root_block.block_with_hash());
-
-        self.committed(time, best_tip.hash());
 
         let mut history_changed = false;
         self.attempts
@@ -309,6 +333,7 @@ impl BlockProducerStats {
                     BlockProductionStatus::Committed
                         | BlockProductionStatus::Canonical { .. }
                         | BlockProductionStatus::Orphaned { .. }
+                        | BlockProductionStatus::Discarded { .. }
                 )
             })
             .for_each(|attempt| {
@@ -328,13 +353,29 @@ impl BlockProducerStats {
                         .get(i - retired.len())
                         .map(AppliedBlock::block_with_hash)
                 };
-                match observed {
+                let depth = best_tip.height().saturating_sub(block.height).min(k);
+                let tip = (block.height == best_tip.height()).then(|| best_tip.block_with_hash());
+                if let BlockProductionStatus::Discarded {
+                    matching_block_confirmations,
+                    ..
+                } = &mut attempt.status
+                {
+                    if let Some(b) = observed.or(tip) {
+                        let now = (b.hash() == &block.hash).then_some(depth);
+                        history_changed |= now.map(step) != matching_block_confirmations.map(step);
+                        *matching_block_confirmations = now;
+                    }
+                    return;
+                }
+                // Another block can take our block's place as the best tip.
+                match observed.or(tip) {
+                    // Our block is the tip: nothing on top of it yet.
+                    Some(b) if b.hash() == &block.hash && observed.is_none() => {}
                     Some(b) if b.hash() == &block.hash => {
-                        let depth = best_tip.height().saturating_sub(block.height).min(k);
                         history_changed |= match attempt.status {
                             BlockProductionStatus::Canonical {
                                 last_observed_confirmations,
-                            } => depth == k && last_observed_confirmations != k,
+                            } => step(depth) != step(last_observed_confirmations),
                             _ => true,
                         };
                         attempt.status = BlockProductionStatus::Canonical {
@@ -389,6 +430,7 @@ impl BlockProducerStats {
     pub fn scheduled(&mut self, time: redux::Timestamp, won_slot: &BlockProducerWonSlot) {
         let slot = won_slot.global_slot();
         self.restored_schedules.remove(&slot);
+        self.injected = None;
         // The new attempt is the one subsequent stage updates must update.
         if self.attempts.iter().any(|a| {
             a.won_slot.global_slot == slot && matches!(a.status, BlockProductionStatus::Missed)
@@ -486,6 +528,11 @@ impl BlockProducerStats {
         });
     }
 
+    /// This node made its own block the sync target.
+    pub fn injected(&mut self, hash: &BlockHash) {
+        self.injected = Some(hash.clone());
+    }
+
     pub fn block_apply_start(&mut self, time: redux::Timestamp, hash: &BlockHash) {
         if !self.is_our_just_produced_block(hash) {
             return;
@@ -502,7 +549,12 @@ impl BlockProducerStats {
     }
 
     pub fn block_apply_end(&mut self, time: redux::Timestamp, hash: &BlockHash) {
-        if !self.latest_attempt_block_hash_matches(hash) {
+        // Only our injected block starts its apply here. With its hash and any
+        // other status it is another node's, or ours applied again.
+        if !matches!(
+            self.latest_attempt_status(hash),
+            Some(BlockProductionStatus::BlockApplyPending)
+        ) {
             return;
         }
 
@@ -516,8 +568,15 @@ impl BlockProducerStats {
         });
     }
 
-    pub fn committed(&mut self, time: redux::Timestamp, hash: &BlockHash) {
-        if !self.latest_attempt_block_hash_matches(hash) {
+    /// Our injected block is in the new best chain: its tip, or below blocks
+    /// that were committed together with it.
+    fn committed(&mut self, time: redux::Timestamp, best_chain: &[AppliedBlock]) {
+        if !best_chain.iter().rev().any(|b| {
+            matches!(
+                self.latest_attempt_status(b.hash()),
+                Some(BlockProductionStatus::BlockApplySuccess)
+            )
+        }) {
             return;
         }
 
@@ -533,14 +592,48 @@ impl BlockProducerStats {
         }
     }
 
-    pub fn discarded(&mut self, time: redux::Timestamp, reason: BlockProducerWonSlotDiscardReason) {
+    /// The producer gave up the latest attempt, with `best_chain` applied.
+    pub fn discarded(
+        &mut self,
+        time: redux::Timestamp,
+        reason: BlockProducerWonSlotDiscardReason,
+        best_chain: &[AppliedBlock],
+    ) {
+        // With no later win known, the producer drops its last won slot at the
+        // next best tip even if its block is in the chain. That block stays
+        // produced, not failed as well.
+        if self.attempts.back().is_some_and(|attempt| {
+            matches!(
+                attempt.status,
+                BlockProductionStatus::Committed
+                    | BlockProductionStatus::Canonical { .. }
+                    | BlockProductionStatus::Orphaned { .. }
+            )
+        }) {
+            return;
+        }
+
+        let matching_block_confirmations = self
+            .attempts
+            .back()
+            .and_then(|attempt| attempt.block.as_ref())
+            .and_then(|block| {
+                let on_top = best_chain
+                    .iter()
+                    .rev()
+                    .position(|b| b.hash() == &block.hash)?;
+                let k = best_chain.last()?.constants().k.as_u32();
+                Some(u32::try_from(on_top).unwrap_or(k).min(k))
+            });
         if self.update("discarded", move |attempt| {
             attempt.status = BlockProductionStatus::Discarded {
                 discard_reason: reason,
+                matching_block_confirmations,
             };
             attempt.times.discarded = Some(time);
             true
-        }) {
+        }) && matching_block_confirmations.is_none()
+        {
             self.blocks_failed = self.blocks_failed.saturating_add(1);
         }
     }
@@ -551,6 +644,10 @@ impl BlockProducerStats {
         // - we must have an attempt to produce a block
         // - we must have just produced the proof for that block
         // - the hash must match
+        // - we must have injected it: another node's block can have its hash
+        if self.injected.as_ref() != Some(hash) {
+            return false;
+        }
         if let Some(attempt) = self.attempts.back() {
             match (&attempt.status, attempt.block.as_ref()) {
                 (BlockProductionStatus::ProofCreateSuccess, Some(block)) => &block.hash == hash,
@@ -776,6 +873,7 @@ mod tests {
         let mut tried = scheduled.clone();
         tried.status = BlockProductionStatus::Discarded {
             discard_reason: BlockProducerWonSlotDiscardReason::BestTipSuperior,
+            matching_block_confirmations: None,
         };
         for attempts in [
             vec![scheduled.clone(), tried.clone()],
@@ -885,6 +983,7 @@ mod tests {
         stats.discarded(
             redux::Timestamp::ZERO,
             BlockProducerWonSlotDiscardReason::BestTipSuperior,
+            &[],
         );
         assert_ne!(stats.revision(), evaluated);
         assert_eq!(stats.blocks_failed, 1);

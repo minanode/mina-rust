@@ -393,6 +393,16 @@ function Summary({
       value: <Count n={sum.lostTie} />,
       detail: "another block won",
     },
+    // Only with a second node on the same key.
+    ...(sum.matched > 0
+      ? [
+          {
+            label: "Matching block",
+            value: <Count n={sum.matched} />,
+            detail: "dropped, same block in the chain",
+          },
+        ]
+      : []),
     {
       label: "Missed",
       value: <Count n={sum.missed} />,
@@ -1083,9 +1093,11 @@ function AttemptRow({
               title={`Block ${formatHeight(b.height)} on the explorer${
                 r.outcome === "missed"
                   ? ": the block made at that height"
-                  : !r.sent || r.outcome === "orphaned"
-                    ? ": the block that won"
-                    : ""
+                  : r.outcome === "matched"
+                    ? ""
+                    : !r.sent || r.outcome === "orphaned"
+                      ? ": the block that won"
+                      : ""
               }`}
             >
               {formatHeight(b.height)}
@@ -1212,7 +1224,7 @@ function AttemptDetail({
               b.hash ? (
                 <span className="flex flex-col items-end gap-1 sm:items-start">
                   <Hash value={b.hash} label="block hash" />
-                  {r.sent ? (
+                  {r.sent || r.outcome === "matched" ? (
                     <TextLink asChild arrow className="w-fit font-sans text-xs">
                       <Link to={`/blocks/${b.hash}`}>In this node</Link>
                     </TextLink>

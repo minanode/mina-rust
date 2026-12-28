@@ -84,10 +84,40 @@ test("each won slot's outcome, the totals, and why no expected wins", async () =
   expect(figure("Won")).toBe("7");
   expect(figure("Produced")).toBe("4");
   expect(figure("Lost the tie")).toBe("3");
+  expect(within(outcomes).queryByText("Matching block")).toBeNull();
 
   expect(screen.getByText("Not reported by this node")).toBeTruthy();
   // No worker on: no worker row.
   expect(screen.queryByText("SNARK worker")).toBeNull();
+});
+
+test("a dropped attempt with its hash in the chain has its own outcome", async () => {
+  const producer = structuredClone(recorded) as unknown as {
+    attempts: {
+      won_slot: { global_slot: number };
+      matching_block_confirmations?: number;
+    }[];
+  };
+  producer.attempts.find(
+    a => a.won_slot.global_slot === 62773,
+  )!.matching_block_confirmations = 3;
+  renderPage({ producer });
+  const slots = await screen.findByRole("heading", { name: "Won slots" });
+  const list = slots.closest("section")!;
+  expect(within(list).getAllByText("Matching block in chain")).toHaveLength(1);
+  expect(within(list).getAllByText("Lost the tie")).toHaveLength(2);
+  const outcomes = screen.getByRole("group", { name: "Outcomes" });
+  expect(
+    within(outcomes).getByText("Matching block").nextElementSibling
+      ?.textContent,
+  ).toBe("1");
+
+  // The block is in this node's chain, so its details link to it.
+  fireEvent.click(screen.getByRole("button", { name: /slot 62,773$/ }));
+  expect(
+    screen.getByRole("link", { name: "In this node" }).getAttribute("href"),
+  ).toMatch(/\/blocks\/3N/);
+  expect(screen.queryByText(/Never sent/)).toBeNull();
 });
 
 test("producer depths use the attempts' own chain bounds without a status root", async () => {
@@ -98,6 +128,19 @@ test("producer depths use the attempts' own chain bounds without a status root",
     await screen.findByText("19 blocks on top when last seen"),
   ).toBeTruthy();
   expect(screen.getByText("12 of 15 blocks on top")).toBeTruthy();
+});
+
+test("a block the node stopped following is not pending", async () => {
+  renderPage({
+    producer: { ...recorded, root_height: 579100, best_tip_height: 579390 },
+  });
+  const slots = await screen.findByRole("heading", { name: "Won slots" });
+  const list = slots.closest("section")!;
+  // Slot 62750's block, 12 deep, is under the root; 62764's, 8 deep, is not.
+  expect(within(list).getAllByText("Last seen in chain")).toHaveLength(1);
+  expect(within(list).getByText("12 blocks on top")).toBeTruthy();
+  expect(within(list).getAllByText("Pending")).toHaveLength(1);
+  expect(within(list).getByText("Confirmed")).toBeTruthy();
 });
 
 test("restored counts are historical while the tip is still genesis", async () => {

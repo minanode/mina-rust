@@ -94,7 +94,7 @@ struct PendingEvents {
 impl PendingEventId {
     fn copy_inc(&mut self) -> Self {
         let copy = *self;
-        let _ = self.0.wrapping_add(1);
+        self.0 = self.0.wrapping_add(1);
         copy
     }
 }

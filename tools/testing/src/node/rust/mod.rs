@@ -59,6 +59,10 @@ impl Node {
         &mut self.store.service
     }
 
+    pub fn stats(&mut self) -> Option<&mut mina_node::stats::Stats> {
+        mina_node::Service::stats(self.service_mut())
+    }
+
     pub fn set_dyn_effects(&mut self, effects: DynEffects) {
         self.service_mut().set_dyn_effects(effects)
     }

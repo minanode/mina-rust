@@ -389,7 +389,7 @@ fn render(
     metric!(
         "mina_block_producer_blocks_failed_total",
         "counter",
-        "Production attempts discarded.",
+        "Production attempts discarded, unless a block with the same state hash was in the best chain.",
         snapshot.block_producer_blocks_failed
     );
     out.push_str("# HELP mina_block_producer_block_production_delay Delay from the won slot start to producing a block, in milliseconds.\n# TYPE mina_block_producer_block_production_delay histogram\n");

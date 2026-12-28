@@ -351,7 +351,7 @@ pub fn transition_frontier_effects<S: crate::Service>(
                     log,
                 );
             }
-            // Save producer history on status changes and at depth k.
+            // Save producer history on status changes, when confirmed, at depth k.
             crate::block_producer_effectful::BlockProducerService::save_block_production(
                 &mut store.service,
             );
