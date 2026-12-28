@@ -9,23 +9,23 @@ export const candidateVersion = "0.25.0";
  * RELEASE_FINAL validates the signer; it does not publish or select a candidate.
  */
 export const release = {
-  version: "0.24.1",
+  version: "0.25.0",
   repositoryUrl: "https://github.com/minanode/mina-rust",
   downloadUrl:
-    "https://github.com/minanode/mina-rust/releases/download/v0.24.1",
-  notesUrl: "https://github.com/minanode/mina-rust/releases/tag/v0.24.1",
+    "https://github.com/minanode/mina-rust/releases/download/v0.25.0",
+  notesUrl: "https://github.com/minanode/mina-rust/releases/tag/v0.25.0",
   /** The Docker image index digest, as the release notes list it. */
   dockerDigest:
-    "sha256:d4e1547d35eb15cde6c164c1a78566b8c714256e74eea2824fabf6932c764390",
+    "sha256:516b4fa84d5c670ad0c5c118af9276dbf7ac97335104a3a4d997391fa6a43835",
 };
 
-/** The web node's release, 0.24.1: minaweb.org and the web archive. It is
- * versioned apart from the native release above; the archive is a 0.24.1
+/** The web node's release, 0.25.0: minaweb.org and the web archive. It is
+ * versioned apart from the native release above; the archive is a 0.25.0
  * release asset. */
 export const webRelease = {
-  version: "0.24.1",
+  version: "0.25.0",
   downloadUrl:
-    "https://github.com/minanode/mina-rust/releases/download/v0.24.1",
+    "https://github.com/minanode/mina-rust/releases/download/v0.25.0",
 };
 
 export function archiveName(arch: string) {
