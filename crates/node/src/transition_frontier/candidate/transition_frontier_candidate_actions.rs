@@ -40,6 +40,12 @@ pub enum TransitionFrontierCandidateAction {
         hash: StateHash,
         chain_proof: (Vec<StateHash>, ArcBlockWithHash),
     },
+    /// The root of this candidate's chain breaks a rule, whoever sends it.
+    #[action_event(level = warn)]
+    BlockChainRootInvalid {
+        hash: StateHash,
+        chain_proof: (Vec<StateHash>, ArcBlockWithHash),
+    },
     BlockSnarkVerifyPending {
         req_id: SnarkBlockVerifyId,
         hash: StateHash,
@@ -47,10 +53,12 @@ pub enum TransitionFrontierCandidateAction {
     #[action_event(level = debug)]
     BlockSnarkVerifySuccess {
         hash: StateHash,
+        req_id: SnarkBlockVerifyId,
     },
     #[action_event(level = warn)]
     BlockSnarkVerifyError {
         hash: StateHash,
+        req_id: SnarkBlockVerifyId,
         error: SnarkBlockVerifyError,
     },
     TransitionFrontierSyncTargetUpdate,
@@ -71,7 +79,9 @@ pub enum TransitionFrontierCandidateAction {
         hash: StateHash,
         peer_id: PeerId,
     },
-    Prune,
+    Prune {
+        best_tip: ArcBlockWithHash,
+    },
 }
 
 impl redux::EnablingCondition<crate::State> for TransitionFrontierCandidateAction {
@@ -79,7 +89,10 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierCandidateActio
         match self {
             TransitionFrontierCandidateAction::P2pBestTipUpdate { .. } => true,
             TransitionFrontierCandidateAction::BlockReceived { block, .. } => {
-                !block.is_genesis() && !state.transition_frontier.candidates.contains(block.hash())
+                let candidates = &state.transition_frontier.candidates;
+                !block.is_genesis()
+                    && !candidates.contains(block.hash())
+                    && !candidates.is_proof_invalid(&block.proof_digest())
             }
             TransitionFrontierCandidateAction::BlockPrevalidateSuccess { hash }
             | TransitionFrontierCandidateAction::BlockPrevalidateError { hash, .. } => state
@@ -91,6 +104,13 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierCandidateActio
                 .transition_frontier
                 .candidates
                 .is_chain_proof_needed(hash),
+            // Anyone can make up a chain for a tip whose proof isn't verified.
+            // Once it is, its chain is asked for again.
+            TransitionFrontierCandidateAction::BlockChainRootInvalid { hash, .. } => state
+                .transition_frontier
+                .candidates
+                .get(hash)
+                .is_some_and(|s| s.chain_proof.is_none() && s.status.is_snark_verify_success()),
             TransitionFrontierCandidateAction::BlockSnarkVerifyPending { req_id, hash } => {
                 state
                     .transition_frontier
@@ -99,16 +119,16 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierCandidateActio
                     .is_some_and(|block| block.status.is_prevalidated())
                     && state.snark.block_verify.jobs.contains(*req_id)
             }
-            TransitionFrontierCandidateAction::BlockSnarkVerifySuccess { hash } => state
-                .transition_frontier
-                .candidates
-                .get(hash)
-                .is_some_and(|block| block.status.is_snark_verify_pending()),
-            TransitionFrontierCandidateAction::BlockSnarkVerifyError { hash, .. } => state
-                .transition_frontier
-                .candidates
-                .get(hash)
-                .is_some_and(|block| block.status.is_snark_verify_pending()),
+            // The result is of the copy that was verified. That one may have
+            // been pruned, and another with the same hash be a candidate now.
+            TransitionFrontierCandidateAction::BlockSnarkVerifySuccess { hash, req_id }
+            | TransitionFrontierCandidateAction::BlockSnarkVerifyError { hash, req_id, .. } => {
+                state
+                    .transition_frontier
+                    .candidates
+                    .get(hash)
+                    .is_some_and(|block| block.status.is_snark_verify_pending(*req_id))
+            }
             TransitionFrontierCandidateAction::TransitionFrontierSyncTargetUpdate => {
                 let Some(best_candidate) =
                     state.transition_frontier.candidates.best_verified_block()
@@ -166,9 +186,7 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierCandidateActio
                     })
                     && p2p.is_best_tip_request_within_budget(peer_id, time)
             }
-            TransitionFrontierCandidateAction::Prune => {
-                state.transition_frontier.candidates.best().is_some()
-            }
+            TransitionFrontierCandidateAction::Prune { .. } => true,
         }
     }
 }

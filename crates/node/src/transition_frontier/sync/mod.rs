@@ -49,6 +49,10 @@ impl PeerBlockFetchError {
 pub enum SyncError {
     #[error("sync failed due to block({}, {}) application error: {1}", .0.height(), .0.hash())]
     BlockApplyFailed(ArcBlockWithHash, String),
+    /// A block fetched to catch up holds what no block may hold. Its hash
+    /// covers that, so no peer has a valid block with this hash.
+    #[error("sync failed due to invalid block({}, {}): {1:?}", .0.height(), .0.hash())]
+    BlockInvalid(ArcBlockWithHash, BlockPrevalidationError),
     /// A block of a frontier store restore's replay failed to apply (I5d1):
     /// the store is at fault, not the block, which is not blacklisted.
     #[error("restore failed due to block({}, {}) application error: {1}", .0.height(), .0.hash())]
@@ -58,7 +62,9 @@ pub enum SyncError {
 impl SyncError {
     pub fn failed_block(&self) -> &ArcBlockWithHash {
         match self {
-            Self::BlockApplyFailed(block, _) | Self::RestoredBlockApplyFailed(block, _) => block,
+            Self::BlockApplyFailed(block, _)
+            | Self::BlockInvalid(block, _)
+            | Self::RestoredBlockApplyFailed(block, _) => block,
         }
     }
 }

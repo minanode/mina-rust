@@ -9,7 +9,7 @@ pub use self::p2p_network_pubsub_actions::P2pNetworkPubsubAction;
 mod p2p_network_pubsub_state;
 pub use self::p2p_network_pubsub_state::{
     P2pNetworkPubsubBlockSource, P2pNetworkPubsubBlockSources, P2pNetworkPubsubClientState,
-    P2pNetworkPubsubClientTopicState, P2pNetworkPubsubState,
+    P2pNetworkPubsubClientTopicState, P2pNetworkPubsubMessageCacheMessage, P2pNetworkPubsubState,
 };
 
 #[cfg(feature = "p2p-libp2p")]

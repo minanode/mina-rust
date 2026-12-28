@@ -376,7 +376,7 @@ pub fn check_store(
             .try_into()
             .map_err(|e| format!("{e:?}"))?;
         scan_state
-            .check_shape()
+            .validate(mina_core::constants::constraint_constants())
             .map_err(|e| format!("scan state: {e}"))?;
         let pending_coinbase: PendingCoinbase = (&parts.pending_coinbase)
             .try_into()

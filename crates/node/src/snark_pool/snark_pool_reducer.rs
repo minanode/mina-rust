@@ -1,5 +1,6 @@
 use super::{
-    check_prover, AdmissionError, AdmissionStage, ProverAccount, ProverAccountRequest, WorkSource,
+    check_prover, check_prover_key, AdmissionError, AdmissionStage, ProverAccount,
+    ProverAccountRequest, WorkSource,
 };
 use crate::ledger::read::{LedgerReadAction, LedgerReadInitCallback, LedgerReadRequest};
 use std::collections::BTreeMap;
@@ -330,7 +331,8 @@ impl SnarkPoolState {
                             .work_is_referenced(&request.work, &request.best_tip)
                             .then_some(())
                             .ok_or(AdmissionError::WorkNotReferenced)
-                    });
+                    })
+                    .and_then(|()| check_prover_key(&request.work.snarker));
                 if let Err(error) = checked {
                     state.admission_stats.rejected(request.stage, error);
                     // These context/fee failures are not invalid proofs. Do not

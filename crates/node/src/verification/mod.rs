@@ -172,6 +172,13 @@ impl VerificationUpdate {
             Err(InvalidDeltaBlockChainProof) => (Failed, NotRun),
             Err(InvalidBodyReference { .. }) => (Passed, Failed),
             Err(BodyProofUnavailable { .. }) => (Passed, NotRun),
+            // Checked after the body reference, which passed.
+            Err(
+                TimestampOutOfRange { .. }
+                | FailedInternalCommand { .. }
+                | InvalidTransactions { .. }
+                | IllFormedCommand { .. },
+            ) => (Passed, Passed),
             Err(InvalidProtocolVersion | MismatchedProtocolVersion | ConsantsMismatch) => {
                 (Passed, NotRun)
             }

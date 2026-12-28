@@ -1,6 +1,7 @@
 //! Apply a chain of precomputed blocks, starting from genesis or from a staged
 //! ledger dump, the way a node applies blocks it receives, and check each
-//! block's staged ledger hash.
+//! block's staged ledger hash, that its commands are well formed, and that the
+//! scan state it leaves is one a bootstrapping node accepts.
 //!
 //! The blocks are the JSON files nodes publish (for example to the public
 //! `mina_network_block_data` bucket), optionally zstd-compressed, named
@@ -52,7 +53,7 @@ use ledger::{
             apply_transaction_first_pass, apply_transaction_second_pass,
             protocol_state::{protocol_state_view, ProtocolStateView},
             transaction_partially_applied::TransactionPartiallyApplied,
-            Transaction,
+            well_formedness, Transaction,
         },
     },
     sparse_ledger::SparseLedger,
@@ -539,6 +540,20 @@ fn main() -> anyhow::Result<()> {
             );
         }
 
+        let (first, second) = {
+            let diff = &block.staged_ledger_diff.diff;
+            (&diff.0, &diff.1)
+        };
+        let commands = first
+            .commands
+            .iter()
+            .chain(second.iter().flat_map(|diff| diff.commands.iter()));
+        for (index, command) in commands.enumerate() {
+            well_formedness::check_in_block(&command.data).map_err(|errors| {
+                anyhow::anyhow!("block {height} {hash}: command {index}: {errors:?}")
+            })?;
+        }
+
         let pred_view = protocol_state_view(&pred_state)?;
         let pred: ProtocolState = (&pred_state).try_into()?;
         let consensus = &state.body.consensus_state;
@@ -597,6 +612,10 @@ fn main() -> anyhow::Result<()> {
                 "block {height} {hash}: staged ledger hash mismatch\n  expected {expected:?}\n  found    {found:?}"
             );
         }
+        applying_ledger
+            .scan_state()
+            .validate(constraint_constants)
+            .map_err(|e| anyhow::anyhow!("block {height} {hash}: scan state: {e}"))?;
         #[cfg(feature = "peak-alloc")]
         if args.probe_witness_at.contains(&height) {
             let scan = applying_ledger.scan_state();

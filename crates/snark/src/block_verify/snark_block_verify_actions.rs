@@ -12,8 +12,8 @@ pub enum SnarkBlockVerifyAction {
         block: VerifiableBlockWithHash,
 
         on_init: redux::Callback<(BlockHash, SnarkBlockVerifyId)>,
-        on_success: redux::Callback<BlockHash>,
-        on_error: redux::Callback<(BlockHash, SnarkBlockVerifyError)>,
+        on_success: redux::Callback<(BlockHash, SnarkBlockVerifyId)>,
+        on_error: redux::Callback<(BlockHash, SnarkBlockVerifyId, SnarkBlockVerifyError)>,
     },
     Pending {
         req_id: SnarkBlockVerifyId,

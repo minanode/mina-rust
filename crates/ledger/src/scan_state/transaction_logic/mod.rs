@@ -50,6 +50,7 @@
 //! - [`transaction_witness`]: Witness generation for transaction proofs
 //! - [`valid`]: Valid (but not yet verified) user commands
 //! - [`verifiable`]: Verifiable user commands ready for proof verification
+//! - [`well_formedness`]: Rules on the commands of a received block
 //! - [`zkapp_command`]: zkApp command processing
 //! - [`zkapp_statement`]: zkApp statement types for proof generation
 
@@ -80,7 +81,7 @@ use crate::{
     },
     sparse_ledger::LedgerIntf,
     zkapps::non_snark::LedgerNonSnark,
-    Account, AccountId, BaseLedger, ControlTag, Timing, TokenId, VerificationKeyWire,
+    Account, AccountId, BaseLedger, Timing, TokenId, VerificationKeyWire,
 };
 use mina_core::constants::ConstraintConstants;
 use mina_curves::pasta::Fp;
@@ -106,6 +107,7 @@ pub mod transaction_union_payload;
 pub mod transaction_witness;
 pub mod valid;
 pub mod verifiable;
+pub mod well_formedness;
 pub mod zkapp_command;
 pub mod zkapp_statement;
 pub use transaction_partially_applied::{
@@ -957,6 +959,16 @@ impl UserCommand {
         }
     }
 
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/mina_base/user_command.ml#L443-L453>
+    fn has_invalid_call_forest(&self) -> bool {
+        match self {
+            UserCommand::SignedCommand(_cmd) => false,
+            UserCommand::ZkAppCommand(cmd) => cmd.has_invalid_call_forest(),
+        }
+    }
+
+    /// [`well_formedness::check_well_formedness`] applies the same rules to a
+    /// command of a received block. Change both.
     pub fn check_well_formedness(&self) -> Result<(), Vec<WellFormednessError>> {
         let mut errors: Vec<_> = [
             (
@@ -974,6 +986,14 @@ impl UserCommand {
             (
                 Self::is_disabled,
                 WellFormednessError::TransactionTypeDisabled,
+            ),
+            (
+                Self::has_invalid_call_forest,
+                WellFormednessError::ZkappInvalidCallForest,
+            ),
+            (
+                Self::has_timing_update,
+                WellFormednessError::TimingUpdateDisabled,
             ),
         ]
         .iter()
@@ -1000,10 +1020,14 @@ pub enum WellFormednessError {
     ZeroVestingPeriod,
     #[error("Zkapp too big: {0}")]
     ZkappTooBig(String),
+    #[error("Zkapp has an invalid call forest (root account updates may not use tokens)")]
+    ZkappInvalidCallForest,
     #[error("Transaction type disabled")]
     TransactionTypeDisabled,
     #[error("Incompatible version")]
     IncompatibleVersion,
+    #[error("Timing updates are disabled")]
+    TimingUpdateDisabled,
 }
 
 impl GenericCommand for UserCommand {

@@ -28,6 +28,8 @@ pub enum PreDiffError {
     CoinbaseError(String),
     InsufficientFee((Fee, Fee)),
     InternalCommandStatusMismatch,
+    /// A coinbase or a fee transfer that was not applied.
+    FailedInternalCommand(TransactionStatus),
     Unexpected(String),
 }
 
@@ -269,6 +271,23 @@ fn create_fee_transfers<'a>(
     Ok(res?)
 }
 
+/// A failed coinbase or fee transfer burns what it pays. Applying the block
+/// checks that each status is the right one, so the ones it claims are enough
+/// here. Only for a diff that is applied: as in OCaml, a block's transactions
+/// can be listed without this.
+///
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/a58f371aed8dd8a2471a5b544751885e1a7b0360/src/lib/staged_ledger/staged_ledger.ml#L1302-L1312>
+fn check_internal_commands_applied<A, B>(
+    (first, second): &(PreDiffTwo<A, B>, Option<PreDiffOne<A, B>>),
+) -> Result<(), PreDiffError> {
+    let second = second.iter().flat_map(|d| &d.internal_command_statuses);
+    let mut statuses = first.internal_command_statuses.iter().chain(second);
+    match statuses.find(|status| !status.is_applied()) {
+        Some(failed) => Err(PreDiffError::FailedInternalCommand(failed.clone())),
+        None => Ok(()),
+    }
+}
+
 fn check_coinbase<A, B>(
     (fst, snd): &(PreDiffTwo<A, B>, Option<PreDiffOne<A, B>>),
 ) -> Result<(), PreDiffError> {
@@ -455,8 +474,7 @@ where
 
     let coinbase_fts_iterator = coinbases.iter().flat_map(|cb| cb.fee_transfer.iter());
 
-    let coinbase_work_fees: Fee =
-        sum_fees(coinbase_fts_iterator.clone(), |ft| ft.fee).expect("OCaml throw here");
+    let coinbase_work_fees: Fee = sum_fees(coinbase_fts_iterator.clone(), |ft| ft.fee)?;
 
     let txn_works_others_iterator = completed_works.iter().filter(|w| &w.prover != receiver);
 
@@ -508,6 +526,13 @@ where
 
     let commands_count = commands.len();
     let coinbases_amount: Vec<Amount> = coinbase_parts.iter().map(|cb| cb.amount).collect();
+
+    // The statuses come from the block. `zip` alone would drop the longer
+    // list's tail, and with it a coinbase or a fee transfer.
+    // OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/staged_ledger/pre_diff_info.ml#L319-L330>
+    if internal_command_statuses.len() != coinbase_parts.len() + fee_transfers.len() {
+        return Err(PreDiffError::InternalCommandStatusMismatch);
+    }
 
     let internal_commands = coinbase_parts
         .into_iter()
@@ -636,6 +661,7 @@ impl diff::Diff {
     where
         F: Fn(Vec<WithStatus<UserCommand>>) -> Result<Vec<valid::UserCommand>, PreDiffError>,
     {
+        check_internal_commands_applied(&self.diff)?;
         let diff = self.validate_commands(check)?;
 
         let coinbase_amount =
@@ -687,6 +713,7 @@ impl with_valid_signatures_and_proofs::Diff {
         PreDiffError,
     > {
         let diff = self.forget_proof_checks();
+        check_internal_commands_applied(&diff.diff)?;
 
         let coinbase_amount =
             diff::coinbase(&diff.diff, constraint_constants, supercharge_coinbase);

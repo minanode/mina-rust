@@ -196,6 +196,12 @@ pub enum AuthOrVersion<'a, T> {
 }
 
 impl Permissions<AuthRequired> {
+    /// Whether a fee transfer or a coinbase can pay the account. Only `None`
+    /// lets one through, as neither carries a signature or a proof.
+    pub fn can_receive_fees(&self) -> bool {
+        matches!(self.access, AuthRequired::None) && matches!(self.receive, AuthRequired::None)
+    }
+
     pub fn iter_as_bits<F>(&self, mut fun: F)
     where
         F: FnMut(AuthOrVersion<'_, bool>),

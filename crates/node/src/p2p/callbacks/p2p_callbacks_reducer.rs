@@ -1,7 +1,9 @@
 use binprot::BinProtWrite;
 use mina_core::{
     block::{
-        prevalidate::{validate_delta_block_chain, BlockPrevalidationError},
+        prevalidate::{
+            validate_delta_block_chain, validate_protocol_versions, BlockPrevalidationError,
+        },
         BlockWithHash,
     },
     bug_condition, log,
@@ -28,7 +30,7 @@ use crate::{
     snark_pool::candidate::SnarkPoolCandidateAction,
     transaction_pool::candidate::TransactionPoolCandidateAction,
     transition_frontier::{
-        body_reference::validate_body_reference,
+        block_contents::{validate_block_contents, validate_root_contents},
         candidate::{allow_block_too_late, TransitionFrontierCandidateAction},
         sync::{
             ledger::{
@@ -40,7 +42,7 @@ use crate::{
                     PeerStagedLedgerPartsFetchError, TransitionFrontierSyncLedgerStagedAction,
                 },
             },
-            PeerBlockFetchError, TransitionFrontierSyncAction,
+            PeerBlockFetchError, SyncError, TransitionFrontierSyncAction,
         },
     },
     watched_accounts::{
@@ -196,13 +198,7 @@ impl crate::State {
                 }
                 let request = get_rpc_request(state, peer_id, *id);
                 State::handle_rpc_channels_response(
-                    dispatcher,
-                    meta,
-                    *id,
-                    *peer_id,
-                    request,
-                    response,
-                    state.verification.fetch_arrival(),
+                    dispatcher, state, meta, *id, *peer_id, request, response,
                 );
                 if is_best_tip_answer {
                     dispatcher.push(TransitionFrontierCandidateAction::ChainProofPeersQuery);
@@ -684,12 +680,12 @@ impl crate::State {
 
     fn handle_rpc_channels_response(
         dispatcher: &mut Dispatcher<Action, State>,
+        state: &State,
         meta: ActionMeta,
         id: u64,
         peer_id: PeerId,
         request: Option<&P2pRpcRequest>,
         response: &Option<Box<P2pRpcResponse>>,
-        arrival: crate::verification::Arrival,
     ) {
         // Non-ledger callbacks can follow a best-tip update that already
         // reused the RPC slot. Preserve their existing response handling;
@@ -824,10 +820,25 @@ impl crate::State {
                     return;
                 };
 
+                // The root is k blocks before the best tip unless it's the
+                // genesis block. OCaml then takes a list of any length, but no
+                // node has more than k blocks after its root, so the blocks a
+                // longer list leads through can't be fetched. This comes
+                // first, as an answer has room for a million hashes.
+                // OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/best_tip_prover/best_tip_prover.ml#L119-L149>
+                let k = state.config.consensus_constants.k as usize;
+                let length = body_hashes.len();
+                if length > k || (length < k && !root_block.is_genesis()) {
+                    mina_core::warn!(meta.time();
+                        kind = "P2pRpcBestTipHashMismatch",
+                        summary = format!("{length} hashes from {peer_id}, not {k}"),
+                        best_tip = best_tip.hash.to_string());
+                    return;
+                }
+
                 // reconstruct hashes
-                let Ok(hashes) = body_hashes
+                let Ok(mut hashes) = body_hashes
                     .iter()
-                    .take(body_hashes.len().saturating_sub(1))
                     .scan(root_block.hash.clone(), |pred_hash, body_hash| {
                         *pred_hash = match StateHash::try_from_hashes(pred_hash, body_hash) {
                             Ok(hash) => hash,
@@ -841,17 +852,37 @@ impl crate::State {
                     return;
                 };
 
-                if let Some(pred_hash) = hashes.last() {
-                    let expected_hash = &best_tip.block.header.protocol_state.previous_state_hash;
-
-                    if pred_hash != expected_hash {
-                        mina_core::warn!(meta.time();
+                // The list must lead from the root to the best tip.
+                let calculated_hash = hashes.pop().unwrap_or_else(|| root_block.hash().clone());
+                if calculated_hash != best_tip.hash {
+                    mina_core::warn!(meta.time();
                         kind = "P2pRpcBestTipHashMismatch",
                         response = serde_json::to_string(&resp).ok(),
-                        expected_hash = expected_hash.to_string(),
-                        calculated_hash = pred_hash.to_string());
-                        return;
+                        expected_hash = best_tip.hash.to_string(),
+                        calculated_hash = calculated_hash.to_string());
+                    return;
+                }
+                // As for a block fetched on its own below: the root may be
+                // applied, and its hash doesn't cover these. The genesis
+                // block's delta proof isn't made as other blocks' are.
+                let header = match root_block.is_genesis() {
+                    true => Ok(()),
+                    false => validate_protocol_versions(&root_block)
+                        .and_then(|()| validate_delta_block_chain(root_block.header())),
+                };
+                if let Err(error) =
+                    header.and_then(|()| validate_root_contents(root_block.block.as_ref()))
+                {
+                    mina_core::warn!(meta.time();
+                        kind = "P2pRpcBestTipRootInvalid",
+                        summary = format!("root {} from {peer_id}: {error:?}", root_block.hash()));
+                    if error.is_forever_invalid() {
+                        dispatcher.push(TransitionFrontierCandidateAction::BlockChainRootInvalid {
+                            hash: best_tip.hash,
+                            chain_proof: (hashes, root_block),
+                        });
                     }
+                    return;
                 }
                 dispatcher.push(TransitionFrontierCandidateAction::BlockChainProofUpdate {
                     hash: best_tip.hash,
@@ -970,12 +1001,27 @@ impl crate::State {
                 // blacklisted.
                 // OCaml: <https://github.com/MinaProtocol/mina/blob/8250f62a9bb6450f6c9fdc9a3af72da62c2f5e39/src/lib/ledger_catchup/super_catchup.ml#L135-L143>
                 let result = validate_delta_block_chain(block.header())
-                    .and_then(|()| validate_body_reference(block.block.as_ref()));
+                    .and_then(|()| validate_protocol_versions(&block))
+                    .and_then(|()| validate_block_contents(block.block.as_ref()));
                 dispatcher.push(
-                    crate::verification::VerificationUpdate::headers(&block, arrival, &result)
-                        .action(),
+                    crate::verification::VerificationUpdate::headers(
+                        &block,
+                        state.verification.fetch_arrival(),
+                        &result,
+                    )
+                    .action(),
                 );
                 if let Err(error) = result {
+                    // Another peer can't have a better block for this hash, so
+                    // the chain that holds it is given up. Does nothing for a
+                    // block fetched ahead, before the sync gets to its blocks.
+                    let best_tip = state.transition_frontier.sync.best_tip();
+                    if let Some(best_tip) = best_tip.filter(|_| error.is_forever_invalid()) {
+                        dispatcher.push(crate::TransitionFrontierAction::SyncFailed {
+                            best_tip: best_tip.clone(),
+                            error: SyncError::BlockInvalid(block.clone(), error.clone()),
+                        });
+                    }
                     mina_core::warn!(meta.time();
                         kind = "P2pRpcResponseBlockInvalid",
                         summary = format!("block {} from {peer_id}: {error:?}", block.hash()));

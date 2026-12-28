@@ -1,6 +1,6 @@
-use std::sync::Arc;
 #[cfg(feature = "peak-alloc")]
 use std::sync::OnceLock;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Optional checkpoints for the single-threaded block replay allocation
 /// harness. Production builds do not contain these calls.
@@ -24,7 +24,7 @@ use crate::{
     decompress_pk,
     scan_state::{
         self,
-        currency::{Amount, Magnitude, Slot},
+        currency::{Amount, Fee, Magnitude, Slot},
         fee_excess::FeeExcess,
         pending_coinbase::{
             update::{Action, StackUpdate, Update},
@@ -1218,14 +1218,22 @@ impl StagedLedger {
 
         {
             let required = required_pairs.len();
-            if work_count < required
-                && data.len() > (self.scan_state.free_space() as usize - required + work_count)
-            {
+            let free_space = self.scan_state.free_space() as usize;
+            if scan_state::parallel_scan::lacks_work(data.len(), free_space, required, work_count) {
                 return Err(StagedLedgerError::InsufficientWork(format!(
                     "Insufficient number of transaction snark work (slots \
                      occupying: {})  required {}, got {}",
                     slots, required, work_count
                 )));
+            }
+            // Work without a job must not reach the scan state, where it would
+            // wait unverified for a job that appears later.
+            // OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/staged_ledger/staged_ledger.ml#L745>
+            if work_count > required {
+                return Err(format!(
+                    "More transaction snark work than jobs: {required} jobs, got {work_count}"
+                )
+                .into());
             }
         }
 
@@ -1429,45 +1437,43 @@ impl StagedLedger {
     ) {
         use super::diff_creation_log::Reason::*;
 
-        if resources.slots_occupied() == 0 {
-            // Done
-        } else if resources.work_constraint_satisfied() {
-            // There's enough work. Check if they satisfy other constraints
-            if resources.budget_sufficient() {
-                if resources.space_constraint_satisfied() {
-                    // Done
-                } else if resources.worked_more(constraint_constants) {
-                    // There are too many fee_transfers(from the proofs)
-                    // occupying the slots. discard one and check
+        // A loop, because a call for every work and command that is discarded
+        // can overflow the stack.
+        while resources.slots_occupied() != 0 {
+            if resources.work_constraint_satisfied() {
+                // There's enough work. Check if they satisfy other constraints
+                if resources.budget_sufficient() {
+                    if resources.space_constraint_satisfied() {
+                        return;
+                    } else if resources.worked_more(constraint_constants) {
+                        // There are too many fee_transfers(from the proofs)
+                        // occupying the slots. discard one and check
+                        let work_opt = resources.discard_last_work(constraint_constants);
+                        if let Some(work) = work_opt {
+                            log.discard_completed_work(ExtraWork, &work);
+                        };
+                    } else {
+                        // Well, there's no space; discard a user command
+                        let uc_opt = resources.discard_user_command();
+                        if let Some(uc) = uc_opt.as_ref() {
+                            log.discard_command(NoSpace, uc);
+                        };
+                    }
+                } else {
+                    // insufficient budget; reduce the cost
                     let work_opt = resources.discard_last_work(constraint_constants);
                     if let Some(work) = work_opt {
-                        log.discard_completed_work(ExtraWork, &work);
+                        log.discard_completed_work(InsufficientFees, &work);
                     };
-                    Self::check_constraints_and_update(constraint_constants, resources, log);
-                } else {
-                    // Well, there's no space; discard a user command
-                    let uc_opt = resources.discard_user_command();
-                    if let Some(uc) = uc_opt.as_ref() {
-                        log.discard_command(NoSpace, uc);
-                    };
-                    Self::check_constraints_and_update(constraint_constants, resources, log);
                 }
             } else {
-                // insufficient budget; reduce the cost
-                let work_opt = resources.discard_last_work(constraint_constants);
-                if let Some(work) = work_opt {
-                    log.discard_completed_work(InsufficientFees, &work);
+                // There isn't enough work for the transactions. Discard a
+                // transaction and check again
+                let uc_opt = resources.discard_user_command();
+                if let Some(uc) = uc_opt.as_ref() {
+                    log.discard_command(NoWork, uc);
                 };
-                Self::check_constraints_and_update(constraint_constants, resources, log);
             }
-        } else {
-            // There isn't enough work for the transactions. Discard a
-            // transaction and check again
-            let uc_opt = resources.discard_user_command();
-            if let Some(uc) = uc_opt.as_ref() {
-                log.discard_command(NoWork, uc);
-            };
-            Self::check_constraints_and_update(constraint_constants, resources, log);
         }
     }
 
@@ -1675,9 +1681,14 @@ impl StagedLedger {
                 ) {
                     res.incr_coinbase_part_by(constraint_constants, count);
 
-                    if res.space_available() {
+                    if res.space_available()
+                        || !res.space_constraint_satisfied()
+                        || !res.work_constraint_satisfied()
+                        || !res.budget_sufficient()
+                    {
                         // All slots could not be filled either because of budget
-                        // constraints or not enough work done. Don't create the second
+                        // constraints or not enough work done. Or the work that came
+                        // back needs more of them than there are. Don't create the second
                         // prediff instead recompute first diff with just once coinbase
                         let res = Self::one_prediff(
                             constraint_constants,
@@ -1743,6 +1754,11 @@ impl StagedLedger {
                     (res, None)
                 } else {
                     match res.available_space() {
+                        // The second part has the coinbase, which is too late
+                        // for a new receiver. OCaml has no such case.
+                        0 if res.receiver_needs_coinbase(constraint_constants) => {
+                            (try_with_coinbase(), None)
+                        }
                         0 => {
                             mina_core::debug!("edge_case: Split commands in 2 diffs/partitions with at least 1 coinbase on next tree (Resources.available_space res = 0)");
                             // generate the next prediff with a coinbase at least
@@ -1911,13 +1927,13 @@ impl StagedLedger {
         let _log_block_creation = log_block_creation.unwrap_or(false);
 
         Self::with_ledger_mask(self.ledger.clone(), move |validating_ledger| {
-            let is_new_account = |pk: &CompressedPubKey| {
+            let account_of = |pk: &CompressedPubKey| {
                 validating_ledger
                     .location_of_account(&AccountId::new(pk.clone(), TokenId::default()))
-                    .is_none()
+                    .and_then(|location| validating_ledger.get(location))
             };
 
-            let is_coinbase_receiver_new = is_new_account(&coinbase_receiver);
+            let is_coinbase_receiver_new = account_of(&coinbase_receiver).is_none();
 
             if supercharge_coinbase {
                 // println!("No locked tokens in the delegator/delegatee account, applying supercharged coinbase");
@@ -1928,6 +1944,7 @@ impl StagedLedger {
 
             let mut completed_works_seq = Vec::with_capacity(work_to_do.len());
             let mut proof_count = 0;
+            let mut total_fee = Fee::zero();
 
             for work in work_to_do {
                 match get_completed_work(&work) {
@@ -1938,20 +1955,39 @@ impl StagedLedger {
                         // for snarking.
                         // This also imposes new snarkers to have a min fee until one of
                         // their snarks are purchased and their accounts get created*)
+                        //
+                        // Discard paid work too if the prover's account can't receive the
+                        // fee: the fee transfer would fail, and with it the block.
+                        let error = match account_of(&cw_checked.prover) {
+                            _ if cw_checked.fee.is_zero() => None,
+                            None => (cw_checked.fee.as_u64()
+                                < constraint_constants.account_creation_fee)
+                                .then_some("insufficient to create the snark worker account"),
+                            Some(account) => (!account.permissions.can_receive_fees())
+                                .then_some("for a snark worker account that cannot receive it"),
+                        };
 
-                        if cw_checked.fee.is_zero()
-                            || cw_checked.fee.as_u64() >= constraint_constants.account_creation_fee
-                            || !(is_new_account(&cw_checked.prover))
-                        {
-                            proof_count += cw_checked.proofs.len();
-                            completed_works_seq.push(cw_checked);
-                        } else {
+                        if let Some(error) = error {
                             mina_core::debug!(
-                                "Staged_ledger_diff creation: Snark fee {:?} \
-                                 insufficient to create the snark worker account",
+                                "Staged_ledger_diff creation: Snark fee {:?} {error}",
                                 cw_checked.fee,
                             );
                             break;
+                        } else {
+                            // Stop at a fee that overflows the total. No block
+                            // can pay it, nor buy the work after it, and OCaml
+                            // raises an exception here.
+                            let Some(sum) = total_fee.checked_add(&cw_checked.fee) else {
+                                mina_core::warn!(
+                                    "Staged_ledger_diff creation: Snark fee {:?} \
+                                     overflows the total work fee",
+                                    cw_checked.fee,
+                                );
+                                break;
+                            };
+                            total_fee = sum;
+                            proof_count += cw_checked.proofs.len();
+                            completed_works_seq.push(cw_checked);
                         }
                     }
                     None => {
@@ -1963,6 +1999,17 @@ impl StagedLedger {
                     }
                 }
             }
+
+            // The accounts the block can pay. Its commands come before its
+            // fee transfers and coinbase, so a zkApp must not close one. Work
+            // may still be dropped below for lack of space or fees, so this
+            // can leave out a zkApp that a later block takes.
+            let paid: BTreeSet<CompressedPubKey> = completed_works_seq
+                .iter()
+                .filter(|work| !work.fee.is_zero())
+                .map(|work| work.prover.clone())
+                .chain([coinbase_receiver.clone()])
+                .collect();
 
             // Transactions in reverse order for faster removal if there is no space when creating the diff
 
@@ -1982,12 +2029,31 @@ impl StagedLedger {
                 if !selection.should_apply(txn.fee_payer(), is_zkapp) {
                     continue;
                 }
+                if let valid::UserCommand::ZkAppCommand(zkapp) = &txn {
+                    if zkapp.zkapp_command.stops_fees_to(&paid) {
+                        mina_core::info!(
+                            "Staged_ledger_diff creation: Skipping a zkApp that would stop \
+                             the block from paying an account"
+                        );
+                        selection.skip(txn.fee_payer());
+                        continue;
+                    }
+                }
+                let command = txn.forget_check();
+                // The pool checks this too, but one such command costs the block.
+                if let Err(errors) = command.check_well_formedness_in_block() {
+                    mina_core::warn!(
+                        "Staged_ledger_diff creation: Skipping an ill-formed command: {errors:?}"
+                    );
+                    selection.skip(txn.fee_payer());
+                    continue;
+                }
                 let res = transaction_validator::apply_transaction_first_pass(
                     constraint_constants,
                     global_slot,
                     current_state_view,
                     validating_ledger,
-                    &Transaction::Command(txn.forget_check()),
+                    &Transaction::Command(command),
                 );
 
                 match res {
@@ -2063,7 +2129,18 @@ impl StagedLedger {
             //     })
             // }
 
-            let diff = with_valid_signatures_and_proofs::Diff { diff };
+            let mut diff = with_valid_signatures_and_proofs::Diff { diff };
+
+            // No node accepts a block whose coinbase or fee transfer failed.
+            // The empty block that is left can't fail, and keeps the slot.
+            if let Some(failed) = diff.failed_internal_command() {
+                mina_core::error!(
+                    "Staged_ledger_diff creation: a coinbase or fee transfer fails \
+                     ({failed:?}); producing an empty block without a coinbase. Check \
+                     that the coinbase receiver's account can receive payments"
+                );
+                diff = with_valid_signatures_and_proofs::Diff::empty();
+            }
 
             Ok((diff, invalid_on_this_ledger))
         })
@@ -4608,6 +4685,65 @@ mod tests_ocaml {
         );
     }
 
+    /// Anyone can offer work at any fee. A fee that no block can pay must not
+    /// stop the node from making a block without that work.
+    #[test]
+    fn work_fees_that_overflow_do_not_panic() {
+        const HUGE: Fee = Fee::from_u64(u64::MAX);
+        const HALF: Fee = Fee::from_u64(1 << 63);
+
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(3);
+        let slot = Slot::from_u32(100);
+        let (current_state, view) = dummy_state_and_view(Some(slot));
+        async_with_ledgers(&state, cmds.clone(), iters, |_, mut sl, _| {
+            let next = |sl: &mut StagedLedger, cmds: &[_], fees: &[Fee], one_prover: bool| {
+                let jobs = sl.scan_state.work_statements_for_new_diff();
+                let work = |stmt: &work::Statement| {
+                    let index = jobs.iter().position(|job| job == stmt)?;
+                    Some(work::Checked {
+                        fee: fees.get(index).copied().unwrap_or(WORK_FEE),
+                        proofs: proofs(stmt),
+                        prover: if one_prover {
+                            SNARK_WORKER_PK.clone()
+                        } else {
+                            gen_keypair().public.into_compressed()
+                        },
+                    })
+                };
+                let (_, diff) = create_and_apply(
+                    None,
+                    None,
+                    slot,
+                    &view,
+                    hashes_abstract(&current_state),
+                    sl,
+                    cmds,
+                    work,
+                );
+                (diff.commands().len(), diff.completed_works().len())
+            };
+            // Fill trees until the first part of a block has jobs.
+            let mut cmds = &cmds[..];
+            while sl.scan_state.partition_if_overflowing().first.1 < 4 {
+                let (used, _) = next(&mut sl, cmds, &[], true);
+                cmds = &cmds[used..];
+            }
+            for one_prover in [false, true] {
+                for fees in [
+                    &[HUGE][..],
+                    &[WORK_FEE, HUGE],
+                    &[WORK_FEE, WORK_FEE, HALF, HALF],
+                    &[HUGE; 4],
+                ] {
+                    let (used, bought) = next(&mut sl.clone(), cmds, fees, one_prover);
+                    assert!(used > 0);
+                    let payable = fees.iter().take_while(|fee| **fee == WORK_FEE).count();
+                    assert!(bought <= payable, "{bought} works bought from {fees:?}");
+                }
+            }
+        });
+    }
+
     /// <https://github.com/MinaProtocol/mina/blob/3753a8593cc1577bcf4da16620daf9946d88e8e5/src/lib/staged_ledger/staged_ledger.ml#L2745>
     fn compute_statutes(
         ledger: Mask,
@@ -4790,6 +4926,590 @@ mod tests_ocaml {
                 assert!(checked);
             },
         );
+    }
+
+    const HAND_MADE_SLOT: Slot = Slot::from_u32(100);
+
+    /// The pre-diff of a block with a coinbase in its first part.
+    fn hand_made_diff(
+        sl: &StagedLedger,
+        completed_works: Vec<work::Work>,
+        first: &[valid::UserCommand],
+        second: Option<&[valid::UserCommand]>,
+    ) -> Diff {
+        let diff = (
+            PreDiffTwo {
+                completed_works,
+                commands: first.to_vec(),
+                coinbase: AtMostTwo::One(None),
+                internal_command_statuses: vec![],
+            },
+            second.map(|commands| PreDiffOne {
+                completed_works: vec![],
+                commands: commands.to_vec(),
+                coinbase: AtMostOne::Zero,
+                internal_command_statuses: vec![],
+            }),
+        );
+        Diff {
+            diff: compute_statutes(
+                sl.ledger.clone(),
+                Amount::from_u64(CONSTRAINT_CONSTANTS.coinbase_amount),
+                HAND_MADE_SLOT,
+                diff,
+            ),
+        }
+    }
+
+    /// Applies a block to a copy of the staged ledger, as the node does.
+    fn try_apply(sl: &StagedLedger, diff: Diff) -> Result<StagedLedger, StagedLedgerError> {
+        try_apply_with(None, sl, diff)
+    }
+
+    fn try_apply_with(
+        skip_verification: Option<SkipVerification>,
+        sl: &StagedLedger,
+        diff: Diff,
+    ) -> Result<StagedLedger, StagedLedgerError> {
+        let (current_state, current_view) = dummy_state_and_view(Some(HAND_MADE_SLOT));
+        let mut sl = sl.clone();
+        sl.apply(
+            skip_verification,
+            &CONSTRAINT_CONSTANTS,
+            HAND_MADE_SLOT,
+            diff,
+            (),
+            &Verifier,
+            &current_view,
+            hashes_abstract(&current_state),
+            COINBASE_RECEIVER.clone(),
+            false,
+        )?;
+        Ok(sl)
+    }
+
+    #[track_caller]
+    fn assert_unexpected(result: Result<StagedLedger, StagedLedgerError>, message: &str) {
+        match result {
+            Err(StagedLedgerError::Unexpected(e)) => assert!(e.contains(message), "{e}"),
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("the block was accepted"),
+        }
+    }
+
+    /// The fees of both parts balance, so only the scan state can refuse the
+    /// block for its size.
+    #[test]
+    fn block_larger_than_a_tree_is_rejected() {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(2);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, sl, _| {
+            // 28 payments, a coinbase and a fee transfer.
+            let sl = try_apply(&sl, hand_made_diff(&sl, vec![], &cmds[..28], None)).unwrap();
+            // 98 transactions fill the tree. The rest go to the next one.
+            let block = |rest: usize| {
+                hand_made_diff(
+                    &sl,
+                    vec![],
+                    &cmds[28..124],
+                    Some(&cmds[124..124 + rest - 1]),
+                )
+            };
+            assert!(try_apply(&sl, block(30)).is_ok());
+            assert_unexpected(
+                try_apply(&sl, block(31)),
+                "Data count (129) exceeded maximum (128)",
+            );
+        });
+    }
+
+    #[test]
+    fn block_with_wrong_internal_status_count_is_rejected() {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(1);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, sl, _| {
+            // A coinbase and a fee transfer, then a coinbase alone.
+            for (commands, count) in [(&cmds[..10], 2), (&cmds[..0], 1)] {
+                let good = hand_made_diff(&sl, vec![], commands, None);
+                assert_eq!(good.diff.0.internal_command_statuses.len(), count);
+                assert!(try_apply(&sl, good.clone()).is_ok());
+
+                for wrong in (0..count + 3).filter(|n| *n != count) {
+                    let mut bad = good.clone();
+                    bad.diff
+                        .0
+                        .internal_command_statuses
+                        .resize(wrong, TransactionStatus::Applied);
+                    assert!(
+                        matches!(
+                            try_apply(&sl, bad),
+                            Err(StagedLedgerError::PreDiff(
+                                PreDiffError::InternalCommandStatusMismatch
+                            ))
+                        ),
+                        "{wrong} statuses for {count} internal commands"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn block_with_work_for_no_job_is_rejected() {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(2);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, sl, _| {
+            // 126 payments, a coinbase and a fee transfer fill a tree.
+            let block = |sl: &StagedLedger, n: usize, works: Vec<work::Work>| {
+                hand_made_diff(sl, works, &cmds[126 * n..126 * (n + 1)], None)
+            };
+            let one = try_apply(&sl, block(&sl, 0, vec![])).unwrap();
+            let two = try_apply(&one, block(&one, 1, vec![])).unwrap();
+            let three = try_apply(&two, block(&two, 2, vec![])).unwrap();
+
+            // The third block has no jobs. It opens those of the fourth.
+            assert!(two.scan_state.work_statements_for_new_diff().is_empty());
+            let jobs = three.scan_state.work_statements_for_new_diff();
+            assert_eq!(jobs.len(), 64);
+            let works = |digest: SokDigest| -> Vec<work::Work> {
+                jobs.iter()
+                    .map(|statement| work::Unchecked {
+                        fee: Fee::zero(),
+                        proofs: statement.map(|s| {
+                            let proof = dummy::dummy_transaction_proof();
+                            LedgerProof::create(s.clone(), digest.clone(), proof)
+                        }),
+                        prover: SNARK_WORKER_PK.clone(),
+                    })
+                    .collect()
+            };
+            let good = works(SokDigest::default());
+            let unverified = works(SokDigest(vec![1; 32]));
+
+            assert!(try_apply(&three, block(&three, 3, good.clone())).is_ok());
+            assert!(try_apply(&three, block(&three, 3, unverified.clone())).is_err());
+            // Nor may it have work when catch-up skips the proofs.
+            for early in [&unverified[..1], &unverified, &good[..1]] {
+                for skip in [None, Some(SkipVerification::All)] {
+                    assert_unexpected(
+                        try_apply_with(skip, &two, block(&two, 2, early.to_vec())),
+                        "More transaction snark work than jobs",
+                    );
+                }
+            }
+        });
+    }
+
+    /// Adds an account that no fee transfer or coinbase can pay.
+    fn close(sl: &mut StagedLedger, pk: &CompressedPubKey, permission: ClosedBy) {
+        let id = AccountId::new(pk.clone(), TokenId::default());
+        let mut account = Account::initialize(&id);
+        account.permissions = closed(permission);
+        sl.ledger.get_or_create_account(id, account).unwrap();
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum ClosedBy {
+        Receive(AuthRequired),
+        Access(AuthRequired),
+    }
+
+    const CLOSED: [ClosedBy; 3] = [
+        ClosedBy::Receive(AuthRequired::Impossible),
+        ClosedBy::Receive(AuthRequired::Signature),
+        ClosedBy::Access(AuthRequired::Proof),
+    ];
+
+    fn closed(permission: ClosedBy) -> Permissions<AuthRequired> {
+        let mut permissions = Permissions::user_default();
+        match permission {
+            ClosedBy::Receive(auth) => permissions.receive = auth,
+            ClosedBy::Access(auth) => permissions.access = auth,
+        }
+        permissions
+    }
+
+    /// The block claims the right status, so only the rule that a coinbase and
+    /// a fee transfer must be applied can refuse it.
+    #[test]
+    fn block_with_a_failed_coinbase_or_fee_transfer_is_rejected() {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(1);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, sl, _| {
+            let open = hand_made_diff(&sl, vec![], &cmds[..10], None);
+            assert!(try_apply(&sl, open).is_ok());
+
+            // A coinbase and a fee transfer, then a coinbase alone.
+            let blocks = [(&cmds[..10], 2), (&cmds[..0], 1)];
+            let cases = CLOSED
+                .into_iter()
+                .flat_map(|p| blocks.map(|block| (p, block)));
+            for (permission, (commands, count)) in cases {
+                let mut sl = sl.clone();
+                sl.ledger = sl.ledger.make_child();
+                close(&mut sl, &COINBASE_RECEIVER, permission);
+                let mut diff = hand_made_diff(&sl, vec![], commands, None);
+                let statuses = &diff.diff.0.internal_command_statuses;
+                assert_eq!(statuses.len(), count);
+                assert!(statuses.iter().all(|s| s.is_failed()), "{permission:?}");
+                for skip in [None, Some(SkipVerification::All)] {
+                    assert!(matches!(
+                        try_apply_with(skip, &sl, diff.clone()),
+                        Err(StagedLedgerError::PreDiff(
+                            PreDiffError::FailedInternalCommand(_)
+                        ))
+                    ));
+                }
+                // Nor can the block claim that they were applied.
+                let statuses = &mut diff.diff.0.internal_command_statuses;
+                statuses.fill(TransactionStatus::Applied);
+                assert!(try_apply(&sl, diff).is_err());
+            }
+        });
+    }
+
+    /// Here the coinbase is applied, and only a prover can't be paid.
+    #[test]
+    fn block_with_only_a_failed_fee_transfer_is_rejected() {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(2);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, mut sl, _| {
+            let closed = gen_keypair().public.into_compressed();
+            close(&mut sl, &closed, CLOSED[0]);
+            let used = blocks_until_work(&mut sl, &cmds);
+            let cmds = &cmds[used..used + 2];
+            let jobs = sl.scan_state.work_statements_for_new_diff();
+            let block = |prover: &CompressedPubKey| {
+                let work = jobs[..2].iter().map(|stmt| work::Work {
+                    fee: WORK_FEE,
+                    proofs: proofs(stmt),
+                    prover: prover.clone(),
+                });
+                hand_made_diff(&sl, work.collect(), cmds, None)
+            };
+            let open = block(&SNARK_WORKER_PK);
+            assert!(try_apply(&sl, open).is_ok());
+
+            let diff = block(&closed);
+            let statuses = &diff.diff.0.internal_command_statuses;
+            let failed: Vec<_> = statuses.iter().map(|s| s.is_failed()).collect();
+            assert_eq!(failed, [false, true]);
+            for skip in [None, Some(SkipVerification::All)] {
+                assert!(matches!(
+                    try_apply_with(skip, &sl, diff.clone()),
+                    Err(StagedLedgerError::PreDiff(
+                        PreDiffError::FailedInternalCommand(_)
+                    ))
+                ));
+            }
+        });
+    }
+
+    /// What `create_diff` makes of these commands, applied to the ledger.
+    fn produce(
+        sl: &StagedLedger,
+        cmds: &[valid::UserCommand],
+        work: impl Fn(&work::Statement) -> Option<work::Checked>,
+    ) -> (Diff, Vec<(valid::UserCommand, String)>) {
+        let view = dummy_state_view(Some(HAND_MADE_SLOT));
+        let (diff, invalid) = sl
+            .create_diff(
+                &CONSTRAINT_CONSTANTS,
+                HAND_MADE_SLOT,
+                None,
+                COINBASE_RECEIVER.clone(),
+                LOGGER,
+                &view,
+                cmds.to_vec(),
+                work,
+                false,
+            )
+            .unwrap();
+        assert!(diff.failed_internal_command().is_none());
+        let (current_state, _) = dummy_state_and_view(Some(HAND_MADE_SLOT));
+        sl.clone()
+            .apply_diff_unchecked(
+                &CONSTRAINT_CONSTANTS,
+                HAND_MADE_SLOT,
+                diff.clone(),
+                LOGGER,
+                &view,
+                hashes_abstract(&current_state),
+                COINBASE_RECEIVER.clone(),
+                false,
+            )
+            .unwrap();
+        (diff.forget(), invalid)
+    }
+
+    /// Full blocks without work, until the next one has jobs.
+    fn blocks_until_work(sl: &mut StagedLedger, cmds: &[valid::UserCommand]) -> usize {
+        for n in 0..3 {
+            // 126 payments, a coinbase and a fee transfer fill a tree.
+            let block = hand_made_diff(sl, vec![], &cmds[126 * n..126 * (n + 1)], None);
+            *sl = try_apply(sl, block).unwrap();
+        }
+        assert_eq!(sl.scan_state.partition_if_overflowing().first, (128, 64));
+        3 * 126
+    }
+
+    /// Work is done in the order of the jobs, so the work after the one that
+    /// can't be paid stays out too.
+    #[test]
+    fn paid_work_of_a_prover_that_cannot_receive_is_left_out() {
+        const PLACE: usize = 5;
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(2);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, mut sl, _| {
+            let provers: Vec<_> = CLOSED
+                .into_iter()
+                .map(|permission| {
+                    let prover = gen_keypair().public.into_compressed();
+                    close(&mut sl, &prover, permission);
+                    prover
+                })
+                .collect();
+            let used = blocks_until_work(&mut sl, &cmds);
+            let cmds = &cmds[used..used + 100];
+            let jobs = sl.scan_state.work_statements_for_new_diff();
+            let works = |prover: &CompressedPubKey, fee: Fee| {
+                let (diff, _) = produce(&sl, cmds, |stmt| {
+                    let place = jobs.iter().position(|job| job == stmt)?;
+                    let (prover, fee) = match place {
+                        PLACE => (prover.clone(), fee),
+                        _ => (SNARK_WORKER_PK.clone(), Fee::zero()),
+                    };
+                    Some(work::Checked {
+                        fee,
+                        proofs: proofs(stmt),
+                        prover,
+                    })
+                });
+                assert!(coinbase_count(&diff) > 0);
+                diff.completed_works().len()
+            };
+            assert!(works(&SNARK_WORKER_PK, WORK_FEE) > PLACE);
+            for prover in provers {
+                assert_eq!(works(&prover, WORK_FEE), PLACE);
+                assert_eq!(works(&prover, Fee::from_u64(1)), PLACE);
+                // Free work pays nobody.
+                assert!(works(&prover, Fee::zero()) > PLACE);
+            }
+        });
+    }
+
+    /// An account with 100 MINA whose key can sign zkApps.
+    fn zkapp_payer(sl: &mut StagedLedger) -> Keypair {
+        let keypair = gen_keypair();
+        let id = AccountId::new(keypair.public.into_compressed(), TokenId::default());
+        let account = Account::create_with(id.clone(), Balance::from_u64(100_000_000_000));
+        sl.ledger.get_or_create_account(id, account).unwrap();
+        keypair
+    }
+
+    /// A zkApp that changes one account. Only creating a diff takes it: its
+    /// signatures are dummies.
+    fn zkapp_that_updates(
+        payer: &Keypair,
+        nonce: u32,
+        account: AccountId,
+        update: zkapp_command::Update,
+    ) -> valid::UserCommand {
+        use crate::scan_state::{currency::Signed, transaction_logic::zkapp_command::*};
+
+        let AccountId {
+            public_key,
+            token_id,
+        } = account;
+        let account_update = AccountUpdate {
+            body: Body {
+                public_key,
+                token_id,
+                update,
+                balance_change: Signed::zero(),
+                increment_nonce: false,
+                events: Events::empty(),
+                actions: Actions::empty(),
+                call_data: Fp::zero(),
+                preconditions: Preconditions {
+                    network: ZkAppPreconditions::accept(),
+                    account: AccountPreconditions(zkapp_command::Account::accept()),
+                    valid_while: Numeric::Ignore,
+                },
+                use_full_commitment: true,
+                implicit_account_creation_fee: false,
+                may_use_token: MayUseToken::No,
+                authorization_kind: AuthorizationKind::Signature,
+            },
+            authorization: Control::Signature(Signature::dummy()),
+        };
+        let fee_payer = FeePayer {
+            body: FeePayerBody {
+                public_key: payer.public.into_compressed(),
+                fee: Fee::from_u64(1_000_000_000),
+                valid_until: None,
+                nonce: Nonce::from_u32(nonce),
+            },
+            authorization: Signature::dummy(),
+        };
+        let command = ZkAppCommand {
+            fee_payer,
+            account_updates: CallForest::empty().cons(None, account_update),
+            memo: Memo::empty(),
+        };
+        UserCommand::ZkAppCommand(Box::new(command)).to_valid_unsafe()
+    }
+
+    /// A block's zkApps come before its coinbase and fee transfers. Anyone can
+    /// send a zkApp that closes their own account, and sell work with it.
+    #[test]
+    fn a_zkapp_that_closes_an_account_the_block_pays_is_left_out() {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(2);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, mut sl, _| {
+            let payer = zkapp_payer(&mut sl);
+            let prover = zkapp_payer(&mut sl).public.into_compressed();
+            let other = zkapp_payer(&mut sl).public.into_compressed();
+            // The signature of the zkApp stands for the receiver's own.
+            let receiver = AccountId::new(COINBASE_RECEIVER.clone(), TokenId::default());
+            let account = Account::create_with(receiver.clone(), Balance::from_u64(1));
+            sl.ledger.get_or_create_account(receiver, account).unwrap();
+            let used = blocks_until_work(&mut sl, &cmds);
+            let payments = &cmds[used..used + 50];
+
+            let included = |permissions, account: &CompressedPubKey, fee: Fee| {
+                let update = |permissions| zkapp_command::Update {
+                    permissions: SetOrKeep::Set(permissions),
+                    ..zkapp_command::Update::noop()
+                };
+                let account = AccountId::new(account.clone(), TokenId::default());
+                let zkapps = [permissions, Permissions::user_default()]
+                    .into_iter()
+                    .zip(0..)
+                    .map(|(permissions, nonce)| {
+                        zkapp_that_updates(&payer, nonce, account.clone(), update(permissions))
+                    });
+                let cmds: Vec<_> = zkapps.chain(payments.iter().cloned()).collect();
+                let (diff, invalid) = produce(&sl, &cmds, |stmt| {
+                    Some(work::Checked {
+                        fee,
+                        proofs: proofs(stmt),
+                        prover: prover.clone(),
+                    })
+                });
+                assert!(invalid.is_empty());
+                assert!(coinbase_count(&diff) > 0);
+                assert!(!diff.completed_works().is_empty());
+                let commands = diff.commands();
+                let (zkapps, paid) = commands
+                    .iter()
+                    .partition::<Vec<_>, _>(|c| matches!(c.data, UserCommand::ZkAppCommand(_)));
+                assert_eq!(paid.len(), payments.len());
+                assert!(zkapps.first().is_none_or(|c| c.status.is_applied()));
+                zkapps.len()
+            };
+            for permission in CLOSED {
+                let closed = || closed(permission);
+                assert_eq!(included(closed(), &prover, WORK_FEE), 0, "{permission:?}");
+                assert_eq!(included(closed(), &COINBASE_RECEIVER, WORK_FEE), 0);
+                // Accounts that the block doesn't pay.
+                assert_eq!(included(closed(), &prover, Fee::zero()), 2);
+                assert_eq!(included(closed(), &other, WORK_FEE), 2);
+            }
+            // A change that leaves the account open.
+            let mut open = Permissions::user_default();
+            open.send = AuthRequired::Impossible;
+            assert_eq!(included(open, &prover, WORK_FEE), 2);
+        });
+    }
+
+    /// No block can pay this receiver. One without a coinbase and commands is
+    /// still a block that other nodes take.
+    #[test]
+    fn a_coinbase_receiver_that_cannot_receive_leaves_an_empty_block() {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(1);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, mut sl, _| {
+            for permission in CLOSED {
+                let mut sl = sl.clone();
+                sl.ledger = sl.ledger.make_child();
+                close(&mut sl, &COINBASE_RECEIVER, permission);
+                let (diff, _) = produce(&sl, &cmds[..10], |_| None);
+                assert!(diff.commands().is_empty(), "{permission:?}");
+                assert_eq!(coinbase_count(&diff), 0);
+                assert!(try_apply(&sl, diff).is_ok());
+            }
+            sl.ledger = sl.ledger.make_child();
+            let (diff, _) = produce(&sl, &cmds[..10], |_| None);
+            assert_eq!(diff.commands().len(), 10);
+            assert_eq!(coinbase_count(&diff), 1);
+        });
+    }
+
+    /// The pool refuses such a command, but one that is there must not cost
+    /// the block. The payer's next command stays out with it.
+    #[test]
+    fn a_command_that_no_block_may_hold_is_left_out() {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(1);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, mut sl, _| {
+            let payer = zkapp_payer(&mut sl);
+            let account = AccountId::new(payer.public.into_compressed(), TokenId::default());
+            let timing = zkapp_command::Update {
+                timing: SetOrKeep::Set(zkapp_command::Timing {
+                    initial_minimum_balance: Balance::from_u64(1),
+                    cliff_time: Slot::from_u32(1000),
+                    cliff_amount: Amount::from_u64(1),
+                    vesting_period: SlotSpan::from_u32(1),
+                    vesting_increment: Amount::from_u64(1),
+                }),
+                ..zkapp_command::Update::noop()
+            };
+            let noop = zkapp_command::Update::noop();
+            for (first, count) in [(timing, 10), (noop.clone(), 12)] {
+                let mut block = vec![
+                    zkapp_that_updates(&payer, 0, account.clone(), first),
+                    zkapp_that_updates(&payer, 1, account.clone(), noop.clone()),
+                ];
+                block.extend_from_slice(&cmds[..10]);
+                let (diff, invalid) = produce(&sl, &block, |_| None);
+                assert!(invalid.is_empty());
+                assert_eq!(diff.commands().len(), count);
+            }
+        });
+    }
+
+    /// Blocks leaving more work than space on a tree are rejected
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/3b57829f2a8f6028d7c487ab5532900e626f84e3/src/lib/staged_ledger/staged_ledger.ml#L3337-L3423>
+    #[test]
+    fn block_that_leaves_more_work_than_space_on_a_tree_is_rejected() {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(2);
+        async_with_ledgers(&state, cmds.clone(), iters, |_, mut sl, _| {
+            let used = blocks_until_work(&mut sl, &cmds);
+            let works: Vec<work::Work> = sl.scan_state.work_statements_for_new_diff()[..62]
+                .iter()
+                .map(|statement| work::Unchecked {
+                    fee: Fee::zero(),
+                    proofs: proofs(statement),
+                    prover: SNARK_WORKER_PK.clone(),
+                })
+                .collect();
+            let block = hand_made_diff(&sl, works, &cmds[used..used + 124], None);
+            let sl = try_apply(&sl, block).unwrap();
+            let partition = sl.scan_state.partition_if_overflowing();
+            assert_eq!(partition.first, (2, 2));
+            assert!(partition.second.is_some());
+
+            let coinbase_alone = hand_made_diff(&sl, vec![], &[], None);
+            assert_unexpected(
+                try_apply(&sl, coinbase_alone),
+                "Insufficient jobs: 2 outstanding for the current tree exceeds \
+                 the remaining space (1)",
+            );
+
+            // The blocks this node makes do that work, or stay empty.
+            let (diff, _) = produce(&sl, &cmds[used + 124..], stmt_to_work_random_prover);
+            assert!(coinbase_count(&diff) > 0);
+            for works in 0..2 {
+                let jobs = sl.scan_state.work_statements_for_new_diff();
+                produce(&sl, &cmds[used + 124..], |stmt| {
+                    let place = jobs.iter().position(|job| job == stmt)?;
+                    (place < works).then(|| stmt_to_work_random_prover(stmt))?
+                });
+            }
+        });
     }
 
     const WORK_FEE: Fee = Fee::from_u64(CONSTRAINT_CONSTANTS.account_creation_fee);
@@ -5476,6 +6196,199 @@ mod tests_ocaml {
         let balance = Balance::from_u64(100_000_000_000);
         let account = Account::create_with(account_id, balance);
         (keypair, account)
+    }
+
+    /// Builds a block for a tree with four places and four jobs left, from
+    /// payments with `payment_fees` and work with `work_fees`. The block has to
+    /// pass the node's own checks.
+    fn block_for_last_four_places(payment_fees: &[u64], work_fees: &[u64]) -> Diff {
+        block_for_last_four_places_to(None, payment_fees, work_fees, &[])
+    }
+
+    /// The same, with the coinbase going to `receiver` and the work done by
+    /// `provers`.
+    fn block_for_last_four_places_to(
+        receiver: Option<CompressedPubKey>,
+        payment_fees: &[u64],
+        work_fees: &[u64],
+        provers: &[CompressedPubKey],
+    ) -> Diff {
+        let (state, cmds, iters) = gen_at_capacity_fixed_blocks(3);
+        let slot = Slot::from_u32(100);
+        let (current_state, view) = dummy_state_and_view(Some(slot));
+        let mut block = None;
+        async_with_ledgers(&state, cmds.clone(), iters, |_, mut sl, _| {
+            let next = |sl: &mut StagedLedger,
+                        receiver: Option<CompressedPubKey>,
+                        cmds: &[_],
+                        provers: &[CompressedPubKey],
+                        fee: &dyn Fn(usize) -> Option<u64>| {
+                let jobs = sl.scan_state.work_statements_for_new_diff();
+                let work = |stmt: &work::Statement| {
+                    let index = jobs.iter().position(|job| job == stmt)?;
+                    Some(work::Checked {
+                        fee: Fee::from_u64(fee(index)?),
+                        proofs: proofs(stmt),
+                        prover: provers.get(index).unwrap_or(&SNARK_WORKER_PK).clone(),
+                    })
+                };
+                let state_and_body = hashes_abstract(&current_state);
+                create_and_apply(receiver, None, slot, &view, state_and_body, sl, cmds, work).1
+            };
+            // Fill three trees, which opens 64 jobs. Then use 124 places of the
+            // fourth tree and do all but four of the jobs.
+            let mut cmds = &cmds[..];
+            for (places, works) in [(128, 0), (128, 0), (128, 0), (64, 60), (60, 0)] {
+                // The coinbase and a fee transfer take two places.
+                let count = places - 2;
+                // The first work is paid, so that the prover has an account.
+                let diff = next(&mut sl, None, &cmds[..count], &[], &|index| match index {
+                    0 if works > 0 => Some(WORK_FEE.as_u64()),
+                    _ => (index < works).then_some(0),
+                });
+                assert_eq!(diff.commands().len(), count);
+                cmds = &cmds[count..];
+            }
+            assert_eq!(sl.scan_state.partition_if_overflowing().first, (4, 4));
+
+            let mut cmds = cmds[..payment_fees.len()].to_vec();
+            for (cmd, fee) in cmds.iter_mut().zip(payment_fees) {
+                let valid::UserCommand::SignedCommand(cmd) = cmd else {
+                    unreachable!()
+                };
+                cmd.payload.common.fee = Fee::from_u64(*fee);
+                let payload = TransactionUnionPayload::of_user_command_payload(&cmd.payload);
+                let mut signers = state.state.iter().map(|(keypair, ..)| keypair);
+                let signer = signers.find(|k| k.public.into_compressed() == cmd.signer);
+                cmd.signature = mina_signer::create_legacy(mina_signer::NetworkId::TESTNET).sign(
+                    signer.unwrap(),
+                    &payload,
+                    mina_signer::NonceMode::Legacy,
+                );
+            }
+            block = Some(next(
+                &mut sl,
+                receiver.clone(),
+                &cmds,
+                provers,
+                &|index| match index {
+                    0..4 => work_fees.get(index).copied(),
+                    _ => Some(0),
+                },
+            ));
+        });
+        block.unwrap()
+    }
+
+    /// The payments cover two of the four works. The coinbase then fills two
+    /// places and pays for the other two, which go back in the order of the
+    /// jobs.
+    #[test]
+    fn work_paid_by_a_split_coinbase_keeps_the_job_order() {
+        let Diff { diff: (one, two) } = block_for_last_four_places(&[1000, 100], &[500; 4]);
+        assert!(matches!(one.coinbase, AtMostTwo::Two(Some((_, Some(_))))));
+        assert_eq!(one.completed_works.len(), 4);
+        assert_eq!(one.commands.len(), 1);
+        assert_eq!(two.unwrap().commands.len(), 1);
+    }
+
+    /// One of the four works is missing, so that three transactions fit. A
+    /// coinbase in the fourth place would have no work.
+    #[test]
+    fn coinbase_without_work_takes_the_place_of_a_payment() {
+        let Diff { diff: (one, two) } = block_for_last_four_places(&[1000; 3], &[0; 3]);
+        assert!(matches!(one.coinbase, AtMostTwo::One(None)));
+        assert_eq!(one.completed_works.len(), 3);
+        assert_eq!(one.commands.len(), 1);
+        assert!(two.is_none());
+    }
+
+    /// The payments can't pay for the fourth work, so it's left out. A coinbase
+    /// that fills the last place would bring it back, and with it a cost the
+    /// fees don't cover. The coinbase then takes the place of a payment.
+    #[test]
+    fn work_that_the_fees_do_not_cover_stays_out() {
+        let Diff { diff: (one, two) } = block_for_last_four_places(&[1000; 4], &[0, 0, 0, 5000]);
+        assert!(matches!(one.coinbase, AtMostTwo::One(None)));
+        assert_eq!(one.completed_works.len(), 3);
+        assert_eq!(one.commands.len(), 1);
+        assert!(two.is_none());
+    }
+
+    /// The coinbase fills two places and takes the two cheapest works. One of
+    /// them is free, so the coinbase pays for the other.
+    #[test]
+    fn a_split_coinbase_pays_for_the_work_that_is_not_free() {
+        let Diff { diff: (one, two) } =
+            block_for_last_four_places(&[1000, 100], &[500, 500, 500, 0]);
+        let AtMostTwo::Two(Some((fee_transfer, None))) = &one.coinbase else {
+            panic!("{:?}", one.coinbase);
+        };
+        assert_eq!(fee_transfer.fee, Fee::from_u64(500));
+        assert_eq!(one.completed_works.len(), 4);
+        assert_eq!(one.commands.len(), 1);
+        assert_eq!(two.unwrap().commands.len(), 1);
+    }
+
+    /// The work left out for its cost comes back when the coinbase fills the
+    /// last places. Here it needs one more fee transfer, for which there is no
+    /// place, or not enough work once the next tree fills up too.
+    #[test]
+    fn work_that_needs_another_fee_transfer_stays_out() {
+        let [a, b, c] = [(); 3].map(|()| gen_keypair().public.into_compressed());
+        let provers = [a.clone(), a, b, c];
+        let mina = |tenths: &[u64]| tenths.iter().map(|n| n * 100_000_000).collect::<Vec<_>>();
+        for (payment_fees, work_fees) in [
+            (vec![65, 1], vec![20, 20, 30, 30]),
+            ([vec![85], vec![10; 130]].concat(), vec![50, 20, 30]),
+        ] {
+            let Diff { diff: (one, two) } = block_for_last_four_places_to(
+                None,
+                &mina(&payment_fees),
+                &mina(&work_fees),
+                &provers,
+            );
+            assert!(matches!(one.coinbase, AtMostTwo::One(Some(_))));
+            assert!(two.is_none());
+        }
+    }
+
+    /// Two works cost all of the coinbase. Split in two it can't pay for both,
+    /// because its first part leaves the receiver the account creation fee.
+    #[test]
+    fn a_split_coinbase_keeps_the_account_creation_fee() {
+        // The coinbase is supercharged here.
+        let half = CONSTRAINT_CONSTANTS.coinbase_amount;
+        block_for_last_four_places(&[2 * half + 1_000_000_000, 100_000_000], &[half; 4]);
+    }
+
+    /// The same when only the first part of the coinbase brings back work. The
+    /// second part is added without choosing the work again.
+    #[test]
+    fn a_split_coinbase_keeps_the_account_creation_fee_without_more_work() {
+        let [a, b, c] = [(); 3].map(|()| gen_keypair().public.into_compressed());
+        let provers = [a.clone(), a, b, c];
+        // The coinbase is supercharged here.
+        let reward = 2 * CONSTRAINT_CONSTANTS.coinbase_amount;
+        block_for_last_four_places_to(None, &[3 * reward, 100_000_000], &[reward; 4], &provers);
+    }
+
+    /// The payments fill the first tree, but their fees are too few to open an
+    /// account for a new coinbase receiver. So the coinbase has to come first.
+    #[test]
+    fn a_new_coinbase_receiver_gets_the_coinbase_in_the_first_part() {
+        let receiver = gen_keypair().public.into_compressed();
+        let Diff { diff: (one, two) } =
+            block_for_last_four_places_to(Some(receiver), &[1000; 8], &[0; 4], &[]);
+        assert!(matches!(one.coinbase, AtMostTwo::One(None)));
+        assert_eq!(one.commands.len(), 2);
+        assert!(two.is_none());
+
+        // A receiver with an account gets a block that uses both trees.
+        let Diff { diff: (one, two) } = block_for_last_four_places(&[1000; 8], &[0; 4]);
+        assert!(matches!(one.coinbase, AtMostTwo::Zero));
+        assert_eq!(one.commands.len(), 3);
+        assert_eq!(two.unwrap().commands.len(), 5);
     }
 
     fn stmt_to_work_zero_fee(

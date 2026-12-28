@@ -3,11 +3,12 @@ use crate::{token::BroadcastAlgorithm, ConnectionAddr, PeerId, StreamId};
 
 use libp2p_identity::ParseError;
 use mina_core::{
+    block::{ArcBlockWithHash, BlockWithHash},
     p2p::P2pNetworkPubsubMessageCacheId,
     snark::{Snark, SnarkJobId},
     transaction::Transaction,
 };
-use mina_p2p_messages::gossip::GossipNetMessageV2;
+use mina_p2p_messages::gossip::{decode_pubsub_data, GossipNetMessageV2};
 use redux::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -353,6 +354,8 @@ pub enum P2pNetworkPubsubMessageCacheMessage {
     },
     PreValidatedBlockMessage {
         block_hash: mina_p2p_messages::v2::StateHash,
+        /// `BlockWithHash::proof_digest`.
+        proof_digest: [u8; 32],
         message: pb::Message,
         peer_id: PeerId,
         time: Timestamp,
@@ -537,6 +540,68 @@ impl P2pNetworkPubsubMessageCache {
             }
             _ => None,
         })
+    }
+
+    /// Select the copy of a block that has the proof that passed validation.
+    /// The hash doesn't cover the proof, so copies with another one share it.
+    pub fn block_message_id(
+        &self,
+        hash: &mina_p2p_messages::v2::StateHash,
+        header: &mina_p2p_messages::v2::MinaBlockHeaderStableV2,
+    ) -> Option<P2pNetworkPubsubMessageCacheId> {
+        self.map.iter().find_map(|(id, message)| match message {
+            P2pNetworkPubsubMessageCacheMessage::PreValidatedBlockMessage {
+                block_hash,
+                message,
+                ..
+            } if block_hash == hash
+                && super::block_gossip::BlockGossipState::has_header(message, header) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+    }
+
+    /// The copies of a block that passed prevalidation, each with its sender
+    /// and its `BlockWithHash::proof_digest`.
+    pub fn block_copies<'a>(
+        &'a self,
+        hash: &'a mina_p2p_messages::v2::StateHash,
+    ) -> impl Iterator<Item = (P2pNetworkPubsubMessageCacheId, &'a PeerId, &'a [u8; 32])> {
+        self.map
+            .iter()
+            .filter_map(move |(id, message)| match message {
+                P2pNetworkPubsubMessageCacheMessage::PreValidatedBlockMessage {
+                    block_hash,
+                    proof_digest,
+                    peer_id,
+                    ..
+                } if block_hash == hash => Some((*id, peer_id, proof_digest)),
+                _ => None,
+            })
+    }
+
+    /// Decodes one of `block_copies`.
+    pub fn prevalidated_block(
+        &self,
+        id: &P2pNetworkPubsubMessageCacheId,
+    ) -> Option<ArcBlockWithHash> {
+        let P2pNetworkPubsubMessageCacheMessage::PreValidatedBlockMessage {
+            block_hash,
+            message,
+            ..
+        } = self.map.get(id)?
+        else {
+            return None;
+        };
+        match decode_pubsub_data(message.data.as_deref()?) {
+            Ok(GossipNetMessageV2::NewState(block)) => Some(BlockWithHash {
+                hash: block_hash.clone(),
+                block,
+            }),
+            _ => None,
+        }
     }
 
     pub fn get_message_id_and_message(

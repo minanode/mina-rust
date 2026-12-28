@@ -637,3 +637,333 @@ fn status_404_pool_minimum_tracks_eviction() {
         Some("4000000000")
     );
 }
+
+/// A top-level account update that asks to use a token is refused; the same
+/// request from a child account update is fine.
+///
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/mina_base/user_command.ml#L443-L453>
+#[test]
+fn zkapp_with_invalid_call_forest_is_not_accepted() {
+    let pool = Harness::new().pool;
+    let prevalidate = |cmd: &ValidCommandWithHash| {
+        pool.prevalidate(diff::Diff {
+            list: vec![cmd.data.forget_check()],
+        })
+    };
+    let valid = zkapp(0, 1, 0, FEE, false, false);
+    prevalidate(&valid).unwrap();
+
+    for may_use_token in [
+        zk::MayUseToken::ParentsOwnToken,
+        zk::MayUseToken::InheritFromParent,
+    ] {
+        for root in 0..2 {
+            let at_the_top = alter_zkapp(&valid, 0, |cmd| {
+                cmd.account_updates.0[root]
+                    .elt
+                    .account_update
+                    .body
+                    .may_use_token = may_use_token.clone();
+            });
+            let Err(TransactionPoolErrors::BatchedErrors(errors)) = prevalidate(&at_the_top) else {
+                panic!("accepted a root account update that uses a token");
+            };
+            assert!(matches!(
+                errors.as_slice(),
+                [TransactionError::WellFormedness(
+                    WellFormednessError::ZkappInvalidCallForest
+                )]
+            ));
+        }
+
+        let in_a_call = alter_zkapp(&valid, 0, |cmd| {
+            let mut child = cmd.account_updates.0.pop().unwrap();
+            child.elt.account_update.body.may_use_token = may_use_token.clone();
+            cmd.account_updates.0[0].elt.calls = CallForest(vec![child]);
+        });
+        prevalidate(&in_a_call).unwrap();
+    }
+}
+
+/// The pool refuses a zkApp that sets the timing of an account, at any depth.
+#[test]
+fn zkapp_with_a_timing_update_is_not_accepted() {
+    let pool = Harness::new().pool;
+    let valid = zkapp(0, 1, 0, FEE, false, false);
+    for (parent, _) in [(None, ()), (Some(0), ())] {
+        let cmd = alter_zkapp(&valid, 0, |cmd| {
+            cmd.account_updates.0[1]
+                .elt
+                .account_update
+                .body
+                .update
+                .timing = zk::SetOrKeep::Set(timing(1));
+            if let Some(parent) = parent {
+                let child = cmd.account_updates.0.pop().unwrap();
+                let parent: &mut zk::Tree<_> = &mut cmd.account_updates.0[parent].elt;
+                parent.calls = CallForest(vec![child]);
+            }
+        });
+        let result = pool.prevalidate(diff::Diff {
+            list: vec![cmd.data.forget_check()],
+        });
+        let Err(TransactionPoolErrors::BatchedErrors(errors)) = result else {
+            panic!("accepted a timing update");
+        };
+        assert!(matches!(
+            errors.as_slice(),
+            [TransactionError::WellFormedness(
+                WellFormednessError::TimingUpdateDisabled
+            )]
+        ));
+        assert_eq!(errors[0].to_string(), "Timing updates are disabled");
+    }
+}
+
+fn timing(vesting_period: u32) -> zk::Timing {
+    zk::Timing {
+        initial_minimum_balance: crate::scan_state::currency::Balance::from_u64(1),
+        cliff_time: Slot::from_u32(1),
+        cliff_amount: Amount::from_u64(0),
+        vesting_period: crate::scan_state::currency::SlotSpan::from_u32(vesting_period),
+        vesting_increment: Amount::from_u64(0),
+    }
+}
+
+/// A block's commands are read as they came, and the pool's once decoded. Both
+/// must find the same errors in the same order.
+#[test]
+fn a_command_breaks_the_same_rules_in_a_block_and_in_the_pool() {
+    use crate::scan_state::transaction_logic::well_formedness;
+    use WellFormednessError::*;
+
+    let base = zkapp(0, 1, 0, FEE, false, false);
+    let too_big = |reason: &str| ZkappTooBig(reason.into());
+    let events = |n: usize| {
+        let mut events = vec![zk::Event(vec![Fp::from(1); 1000]); n / 1000];
+        events.push(zk::Event(vec![Fp::from(1); n % 1000]));
+        events
+    };
+    let old_version = || {
+        let mut permissions = crate::Permissions::user_default();
+        permissions.set_verification_key.txn_version =
+            crate::scan_state::currency::TxnVersion::from_u32(
+                crate::TXN_VERSION_CURRENT.as_u32() - 1,
+            );
+        permissions
+    };
+    fn body(cmd: &mut zk::ZkAppCommand, root: usize) -> &mut zk::Body {
+        &mut cmd.account_updates.0[root].elt.account_update.body
+    }
+    /// The second account update becomes a call of a call of the first.
+    fn nest(cmd: &mut zk::ZkAppCommand) {
+        let mut middle = cmd.account_updates.0[0].clone();
+        let body = &mut middle.elt.account_update.body;
+        body.update = zk::Update::noop();
+        body.events = zk::Events::empty();
+        body.actions = zk::Actions::empty();
+        middle.elt.calls = CallForest(vec![cmd.account_updates.0.pop().unwrap()]);
+        cmd.account_updates.0[0].elt.calls = CallForest(vec![middle]);
+    }
+    type Change<'a> = Box<dyn Fn(&mut zk::ZkAppCommand) + 'a>;
+    let repeat = |cmd: &mut zk::ZkAppCommand, n: usize| {
+        let node = cmd.account_updates.0[0].clone();
+        cmd.account_updates.0 = vec![node; n];
+    };
+    let cases: Vec<(&str, Change<'_>, Vec<WellFormednessError>)> = vec![
+        ("as it is", Box::new(|_| ()), vec![]),
+        (
+            "a fee below the minimum",
+            Box::new(|c| c.fee_payer.body.fee = Fee::from_u64(999_999)),
+            vec![InsufficientFee],
+        ),
+        (
+            "the minimum fee",
+            Box::new(|c| c.fee_payer.body.fee = Fee::from_u64(1_000_000)),
+            vec![],
+        ),
+        (
+            "a timing",
+            Box::new(|c| body(c, 1).update.timing = zk::SetOrKeep::Set(timing(1))),
+            vec![TimingUpdateDisabled],
+        ),
+        (
+            "a timing that never vests",
+            Box::new(|c| body(c, 0).update.timing = zk::SetOrKeep::Set(timing(0))),
+            vec![ZeroVestingPeriod, TimingUpdateDisabled],
+        ),
+        (
+            "a nested timing",
+            Box::new(|c| {
+                body(c, 1).update.timing = zk::SetOrKeep::Set(timing(0));
+                nest(c);
+            }),
+            vec![ZeroVestingPeriod, TimingUpdateDisabled],
+        ),
+        (
+            "the permissions of another version",
+            Box::new(move |c| {
+                body(c, 1).update.permissions = zk::SetOrKeep::Set(old_version());
+                nest(c);
+            }),
+            vec![IncompatibleVersion],
+        ),
+        (
+            "permissions of this version",
+            Box::new(|c| {
+                body(c, 1).update.permissions =
+                    zk::SetOrKeep::Set(crate::Permissions::user_default());
+            }),
+            vec![],
+        ),
+        (
+            "a token at the top",
+            Box::new(|c| body(c, 1).may_use_token = zk::MayUseToken::InheritFromParent),
+            vec![ZkappInvalidCallForest],
+        ),
+        (
+            "a token in a call",
+            Box::new(|c| {
+                body(c, 1).may_use_token = zk::MayUseToken::ParentsOwnToken;
+                nest(c);
+            }),
+            vec![],
+        ),
+        (
+            "the most events and actions",
+            Box::new(|c| {
+                body(c, 0).events = zk::Events(events(24));
+                body(c, 1).events = zk::Events(events(1000));
+                body(c, 0).actions = zk::Actions(events(1024));
+                nest(c);
+            }),
+            vec![],
+        ),
+        (
+            "an event too many",
+            Box::new(|c| {
+                body(c, 0).events = zk::Events(events(24));
+                body(c, 1).events = zk::Events(events(1001));
+                nest(c);
+            }),
+            vec![too_big("too many event elements")],
+        ),
+        (
+            "an action too many",
+            Box::new(|c| body(c, 1).actions = zk::Actions(events(1025))),
+            vec![too_big("too many action elements")],
+        ),
+        // The fee payer and an odd number of account updates pair up.
+        ("16 segments", Box::new(|c| repeat(c, 31)), vec![]),
+        (
+            "17 segments",
+            Box::new(|c| repeat(c, 32)),
+            vec![too_big("zkapp transaction too expensive")],
+        ),
+        (
+            "everything",
+            Box::new(|c| {
+                repeat(c, 32);
+                c.fee_payer.body.fee = Fee::zero();
+                body(c, 0).update.timing = zk::SetOrKeep::Set(timing(0));
+                body(c, 1).update.permissions = zk::SetOrKeep::Set(old_version());
+                body(c, 2).may_use_token = zk::MayUseToken::ParentsOwnToken;
+                body(c, 3).events = zk::Events(events(1025));
+                body(c, 3).actions = zk::Actions(events(1025));
+            }),
+            vec![
+                InsufficientFee,
+                ZeroVestingPeriod,
+                IncompatibleVersion,
+                ZkappInvalidCallForest,
+                TimingUpdateDisabled,
+                too_big(
+                    "zkapp transaction too expensive;too many event elements;\
+                     too many action elements",
+                ),
+            ],
+        ),
+    ];
+    let result = |errors: &[WellFormednessError]| {
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.to_vec())
+        }
+    };
+    let check = |name: &str, command: UserCommand, errors: &[WellFormednessError]| {
+        let wire = v2::MinaBaseUserCommandStableV2::from(&command);
+        assert_eq!(command.check_well_formedness(), result(errors), "{name}");
+        assert_eq!(
+            well_formedness::check_well_formedness(&wire),
+            result(errors),
+            "{name}"
+        );
+        // A block may hold a command that pays less than the pool asks for.
+        let in_block: Vec<_> = errors
+            .iter()
+            .filter(|e| **e != InsufficientFee)
+            .cloned()
+            .collect();
+        assert_eq!(
+            command.check_well_formedness_in_block(),
+            result(&in_block),
+            "{name}"
+        );
+        assert_eq!(
+            well_formedness::check_in_block(&wire),
+            result(&in_block),
+            "{name}"
+        );
+    };
+    for (name, change, errors) in cases {
+        let UserCommand::ZkAppCommand(mut command) = base.data.forget_check() else {
+            unreachable!()
+        };
+        change(&mut command);
+        check(name, UserCommand::ZkAppCommand(command), &errors);
+    }
+    let payment = |fee| payment(0, 0, MINA, fee).data.forget_check();
+    check("a payment", payment(1_000_000), &[]);
+    check("a cheap payment", payment(999_999), &[InsufficientFee]);
+}
+
+/// The size rule counts the segments that the proofs of a zkApp are made from.
+#[test]
+fn a_zkapps_segments_are_the_ones_it_is_proved_in() {
+    use crate::{
+        proofs::zkapp::group::group_by_zkapp_command_rev,
+        scan_state::transaction_logic::well_formedness::count_segments,
+    };
+
+    let UserCommand::ZkAppCommand(mut command) =
+        zkapp(0, 1, 0, FEE, false, false).data.forget_check()
+    else {
+        unreachable!()
+    };
+    let node = command.account_updates.0[0].clone();
+    let proof = zk::Control::Proof(crate::dummy::sideloaded_proof().into());
+    for len in 0..=8 {
+        for proofs in 0..1u32 << len {
+            let has_proof = |i: usize| proofs & (1 << i) != 0;
+            command.account_updates.0 = (0..len)
+                .map(|i| {
+                    let mut node = node.clone();
+                    if has_proof(i) {
+                        node.elt.account_update.authorization = proof.clone();
+                    }
+                    node
+                })
+                .collect();
+            let groups = group_by_zkapp_command_rev::<_, (), (), ()>(
+                [&*command],
+                vec![vec![((), (), ())], vec![((), (), ()); len + 2]],
+            );
+            assert_eq!(
+                count_segments((0..len).map(has_proof)),
+                groups.len(),
+                "{len} account updates, proofs {proofs:b}"
+            );
+        }
+    }
+}

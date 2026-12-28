@@ -32,8 +32,17 @@ use super::{
     TransitionFrontierSyncLedgerPending, TransitionFrontierSyncState,
 };
 
+#[path = "best_tip_proof_sync_tests.rs"]
+mod best_tip_proof_sync_tests;
+
+#[path = "block_contents_sync_tests.rs"]
+mod block_contents_sync_tests;
+
 #[path = "bootstrap_status_tests.rs"]
 mod bootstrap_status_tests;
+
+#[path = "block_proof_sync_tests.rs"]
+mod block_proof_sync_tests;
 
 #[path = "fresh_sync_tests.rs"]
 mod fresh_sync_tests;

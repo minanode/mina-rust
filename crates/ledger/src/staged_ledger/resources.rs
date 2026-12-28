@@ -173,8 +173,10 @@ impl Resources {
             StagedLedger::coinbase_amount(supercharge_coinbase, constraint_constants)?;
 
         // if the coinbase receiver is new then the account creation fee will
-        // be deducted from the reward
-        let budget = if is_coinbase_receiver_new {
+        // be deducted from the reward. The first part of a split coinbase
+        // always leaves the receiver that fee. OCaml overlooks this and fails
+        // to make the block.
+        let budget = if is_two || is_coinbase_receiver_new {
             coinbase_amount
                 .checked_sub(&Amount::from_u64(constraint_constants.account_creation_fee))?
         } else {
@@ -197,12 +199,17 @@ impl Resources {
                 (Some(w1), Some(w2)) => {
                     let sum = w1.fee.checked_add(&w2.fee)?;
 
-                    if Amount::of_fee(&sum) < budget {
+                    if Amount::of_fee(&sum) <= budget {
                         let stmt1 = w1.statement();
                         let stmt2 = w2.statement();
-                        let cb = AtMostTwo::Two(
-                            Self::coinbase_ft(w1).map(|ft| (ft, Self::coinbase_ft(w2))),
-                        );
+                        // A free `w1` leaves the coinbase to pay for `w2` alone.
+                        // OCaml then has it pay for neither, so nobody pays for
+                        // `w2`.
+                        let ft2 = Self::coinbase_ft(w2);
+                        let cb = AtMostTwo::Two(match Self::coinbase_ft(w1) {
+                            Some(ft1) => Some((ft1, ft2)),
+                            None => ft2.map(|ft2| (ft2, None)),
+                        });
 
                         // Why add work without checking if work constraints are
                         // satisfied? If we reach here then it means that we are trying to
@@ -213,7 +220,7 @@ impl Resources {
                         // reduce the slots occupied by fee transfers*)
 
                         Some((cb, diff(works, &[stmt1, stmt2])))
-                    } else if Amount::of_fee(&w1.fee) <= coinbase_amount {
+                    } else if Amount::of_fee(&w1.fee) <= budget {
                         let stmt = w1.statement();
                         let cb = AtMostTwo::Two(Self::coinbase_ft(w1).map(|ft| (ft, None)));
                         Some((cb, diff(works, &[stmt])))
@@ -263,7 +270,7 @@ impl Resources {
             (true, Some((ft, rem_cw))) => (ft, rem_cw),
             (true, None) => {
                 // Coinbase could not be added because work-fees > coinbase-amount
-                if job_count == 0 || slots - job_count >= 1 {
+                if job_count == 0 || slots > job_count {
                     // Either no jobs are required or there is a free slot that can be filled
                     // without having to include any work
                     (AtMostTwo::One(None), cw_seq.to_vec())
@@ -445,6 +452,15 @@ impl Resources {
         self.budget.is_ok()
     }
 
+    /// Whether the coinbase receiver has no account and gets fees that are too
+    /// few to open one. It then needs the coinbase before these fees.
+    pub fn receiver_needs_coinbase(&self, constraint_constants: &ConstraintConstants) -> bool {
+        self.is_coinbase_receiver_new
+            && self.budget.as_ref().is_ok_and(|fees| {
+                !fees.is_zero() && fees.as_u64() < constraint_constants.account_creation_fee
+            })
+    }
+
     /// <https://github.com/MinaProtocol/mina/blob/05c2f73d0f6e4f1341286843814ce02dcb3919e0/src/lib/staged_ledger/staged_ledger.ml#L1402>
     pub fn coinbase_added(&self) -> u64 {
         match &self.coinbase {
@@ -516,7 +532,7 @@ impl Resources {
 
         // If more jobs were added in the previous diff then ( t.max_space-t.max_jobs)
         // slots can go for free in this diff
-        no_of_proof_bundles == self.max_jobs || slots <= self.max_space - self.max_jobs
+        no_of_proof_bundles == self.max_jobs || slots + self.max_jobs <= self.max_space
     }
 
     /// <https://github.com/MinaProtocol/mina/blob/05c2f73d0f6e4f1341286843814ce02dcb3919e0/src/lib/staged_ledger/staged_ledger.ml#L1440>
@@ -642,6 +658,19 @@ impl Resources {
         cw_count > 0 && cw_count >= slots
     }
 
+    /// Whether the coinbase is split and can't pay for its one work and leave
+    /// the receiver the account creation fee.
+    fn split_coinbase_too_small(&self, constraint_constants: &ConstraintConstants) -> bool {
+        let AtMostTwo::Two(Some((ft, None))) = &self.coinbase else {
+            return false;
+        };
+        StagedLedger::coinbase_amount(self.supercharge_coinbase, constraint_constants)
+            .and_then(|amount| {
+                amount.checked_sub(&Amount::from_u64(constraint_constants.account_creation_fee))
+            })
+            .is_none_or(|most| Amount::of_fee(&ft.fee) > most)
+    }
+
     /// <https://github.com/MinaProtocol/mina/blob/05c2f73d0f6e4f1341286843814ce02dcb3919e0/src/lib/staged_ledger/staged_ledger.ml#L1532>
     pub fn incr_coinbase_part_by(
         &mut self,
@@ -666,23 +695,34 @@ impl Resources {
         };
 
         let by_one = |this: &mut Self| -> Result<(), String> {
-            if !this.discarded.completed_work.is_empty() {
-                let coinbase = incr(&this.coinbase)?;
-                let w = this.discarded.completed_work.remove(0);
+            let coinbase = incr(&this.coinbase)?;
 
-                // TODO: Not sure if it should push at the end here
+            // The work discarded last comes first in the order of the jobs
+            if let Some(w) = this.discarded.completed_work.pop() {
                 this.completed_work_rev.insert(0, w);
                 this.coinbase = coinbase;
 
                 this.reselect_coinbase_work(constraint_constants);
+                // The coinbase takes the cheapest work, so the fees may have to
+                // pay for the work that is back. OCaml keeps the old budget and
+                // fails to make the block when they can't.
+                this.budget = this.rebudget();
             } else {
-                let coinbase = incr(&this.coinbase)?;
-                this.coinbase = coinbase;
+                let previous = std::mem::replace(&mut this.coinbase, coinbase);
 
                 if !this.work_done() {
+                    this.coinbase = previous;
                     return Err("Could not increment coinbase transaction count because of \
                          insufficient work"
                         .to_string());
+                }
+                // The first part of a split coinbase leaves the receiver the
+                // account creation fee, so it can be too small for the work
+                // that a whole one paid for. OCaml overlooks this and fails to
+                // make the block.
+                if this.split_coinbase_too_small(constraint_constants) {
+                    this.reselect_coinbase_work(constraint_constants);
+                    this.budget = this.rebudget();
                 }
             }
 
@@ -700,5 +740,40 @@ impl Resources {
         if let Err(e) = apply(self) {
             mina_core::warn!("Error when increasing coinbase: {:?}", e);
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tree can have more jobs than places left. OCaml's `max_space -
+    /// max_jobs` is then negative, so no transaction goes without work.
+    #[test]
+    fn more_jobs_than_places_leave_no_free_place() {
+        let resources = |places, jobs| {
+            Resources::init(
+                mina_core::constants::constraint_constants(),
+                vec![],
+                vec![],
+                (places, jobs),
+                CompressedPubKey::empty(),
+                true,
+                false,
+                (),
+                false,
+            )
+        };
+        // One place is free of work, so the coinbase takes it.
+        let free = resources(3, 2);
+        assert!(matches!(free.coinbase, AtMostTwo::One(None)));
+        assert!(free.work_constraint_satisfied());
+
+        for (places, jobs) in [(2, 2), (1, 2)] {
+            let mut resources = resources(places, jobs);
+            assert!(matches!(resources.coinbase, AtMostTwo::Zero));
+            resources.coinbase = AtMostTwo::One(None);
+            assert!(!resources.work_constraint_satisfied());
+        }
     }
 }

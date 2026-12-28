@@ -388,11 +388,11 @@ impl BlockProducerEnabled {
                             BlockProducerAction::BlockProofVerifyPending { block_hash, req_id }
                         }),
                     on_success: callback!(
-                        on_produced_block_verify_success(block_hash: v2::StateHash) -> crate::Action {
+                        on_produced_block_verify_success((block_hash: v2::StateHash, _req_id: SnarkBlockVerifyId)) -> crate::Action {
                             BlockProducerAction::BlockProveSuccess { block_hash }
                         }),
                     on_error: callback!(
-                        on_produced_block_verify_error((block_hash: v2::StateHash, _error: SnarkBlockVerifyError)) -> crate::Action {
+                        on_produced_block_verify_error((block_hash: v2::StateHash, _req_id: SnarkBlockVerifyId, _error: SnarkBlockVerifyError)) -> crate::Action {
                             BlockProducerAction::BlockProofRejected { block_hash }
                         }),
                 });

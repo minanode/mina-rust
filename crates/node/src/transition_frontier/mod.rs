@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod block_contents;
 pub mod body_reference;
 pub mod candidate;
 pub mod genesis;
