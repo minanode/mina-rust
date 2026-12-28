@@ -53,8 +53,8 @@ notes](docs/release/0.25.0.md).
   ([#86](https://github.com/minanode/mina-rust/pull/86))
 - **Block producer**: the node saves the confirmation count at 15 blocks too, so
   a confirmed block no longer shows as pending after an outage. A block that the
-  node can't follow any more, and never saw with 15 on top, shows as "Last seen
-  in chain" ([#86](https://github.com/minanode/mina-rust/pull/86))
+  node can't follow any more, and whose last saved count is below 15, shows as
+  "Last seen in chain" ([#86](https://github.com/minanode/mina-rust/pull/86))
 - **Block producer**: a block of the node's own that enters the chain with
   another on top counts as produced. One that another block replaces shows as
   orphaned at once ([#86](https://github.com/minanode/mina-rust/pull/86))
