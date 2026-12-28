@@ -7,22 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-28
+
+0.25.0 adds the block checks of OCaml Mina 4.0.6, and fixes how a node finds its
+first peers. Upgrade every node, block producers first. See [the release
+notes](docs/release/0.25.0.md).
+
+### OCaml node
+
+- **Consensus**: the node refuses a block whose body isn't the one its header
+  names, whose timestamp doesn't fit in 63 bits, that holds an ill-formed user
+  command, or whose coinbase or fee transfer was not applied. It makes these
+  checks wherever the block comes from, as OCaml 4.0.6 does. The root block of a
+  chain may hold a failed coinbase or fee transfer, but they must add up
+  ([#87](https://github.com/minanode/mina-rust/pull/87))
+- **zkApps**: the pool and blocks refuse a zkApp command that sets an account's
+  timing, or whose top-level account update uses the token of a parent
+  ([#87](https://github.com/minanode/mina-rust/pull/87))
+- **Ledger**: the node refuses a block with more SNARK work than jobs, more
+  transactions than fit, or a wrong number of statuses. Three rare transactions
+  get the same status as in OCaml
+  ([#87](https://github.com/minanode/mina-rust/pull/87))
+- **Sync**: a scan state from a peer must have the network's constants and its
+  jobs in order, and the proof of a best tip must lead from its root to the tip
+  ([#87](https://github.com/minanode/mina-rust/pull/87))
+
 ### Changed
 
-- **Node**: a node that is given no peers downloads its network's list of seeds
-  when it starts, as the OCaml node does. It dials those seeds and the built-in
-  ones. After 5 seconds without the list, it dials the built-in ones alone. A
-  genesis config can name another list, as `daemon.peer_list_url`
+- **Block producer**: blocks propose protocol version 4.0.6 by default, as OCaml
+  4.0.6 does ([#87](https://github.com/minanode/mina-rust/pull/87))
+- **Node**: a node started without `--peers`, a peer list or `--seed` downloads
+  its network's list of seeds, as the OCaml node does. It dials those seeds and
+  the built-in ones. After 5 seconds without the list, it dials the built-in
+  ones alone. A genesis config can name another list, as `daemon.peer_list_url`
   ([#85](https://github.com/minanode/mina-rust/pull/85))
 
 ### Fixed
 
+- **Block producer**: the node no longer loses a slot to a block that it can't
+  make or then refuses, in several rare cases. If the coinbase or a fee transfer
+  would still fail, it makes an empty block
+  ([#87](https://github.com/minanode/mina-rust/pull/87))
+- **Block producer**: a slot that another node with the same key won with the
+  same block shows as "Matching block in chain", not as lost
+  ([#86](https://github.com/minanode/mina-rust/pull/86))
+- **Block producer**: the node saves the confirmation count at 15 blocks too, so
+  a confirmed block no longer shows as pending after an outage. A block that the
+  node can't follow any more, and never saw with 15 on top, shows as "Last seen
+  in chain" ([#86](https://github.com/minanode/mina-rust/pull/86))
+- **Block producer**: a block of the node's own that enters the chain with
+  another on top counts as produced. One that another block replaces shows as
+  orphaned at once ([#86](https://github.com/minanode/mina-rust/pull/86))
+- **Node**: a refused block no longer hides the best chain without it, and a
+  block with a changed proof, body or protocol version no longer makes the node
+  refuse the unchanged block with the same hash
+  ([#87](https://github.com/minanode/mina-rust/pull/87))
+- **Node**: a peer whose name doesn't resolve at startup is looked up again
+  until it does. Before, a node that started without a network had no peers
+  until a restart ([#85](https://github.com/minanode/mina-rust/pull/85))
 - **Node**: the built-in mainnet seeds are those of the official list again. Six
   had changed their peer IDs, so a new node found few peers
   ([#85](https://github.com/minanode/mina-rust/pull/85))
-- **Node**: a peer list with an address that starts with a character longer than
-  a byte, such as a byte order mark, no longer makes the node panic. The address
-  is skipped
+- **Node**: the node skips a malformed address in a peer list and starts
   ([#85](https://github.com/minanode/mina-rust/pull/85))
 
 ## [0.24.1] - 2026-12-15
