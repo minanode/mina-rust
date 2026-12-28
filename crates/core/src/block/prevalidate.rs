@@ -32,18 +32,41 @@ pub enum BlockPrevalidationError {
     BodyProofUnavailable {
         error: String,
     },
+    /// More milliseconds than OCaml's signed 64-bit `Time.t` holds.
+    TimestampOutOfRange {
+        timestamp: u64,
+    },
+    /// A coinbase or fee transfer of the block was not applied.
+    FailedInternalCommand {
+        index: usize,
+    },
+    /// The body's coinbase, fees and statuses don't make a list of
+    /// transactions.
+    InvalidTransactions {
+        error: String,
+    },
+    /// A command of the block breaks a well-formedness rule.
+    IllFormedCommand {
+        index: usize,
+        errors: Vec<String>,
+    },
 }
 
 impl BlockPrevalidationError {
     /// Whether a block with this error's hash can be rejected for good.
     ///
-    /// The state hash covers neither the delta block chain proof nor the body,
-    /// so a peer can pair an honest header with a bad proof or body: the block
-    /// may still arrive intact from another peer.
+    /// The state hash covers the protocol state alone. A peer can change the
+    /// protocol versions, the delta block chain proof or the body of an honest
+    /// block, which may still arrive intact from another peer. An error in what
+    /// the body holds is for good, as the body is known to be the header's by
+    /// then.
     pub fn is_forever_invalid(&self) -> bool {
         !matches!(
             self,
-            Self::ReceivedTooEarly { .. }
+            Self::NonEmptyStagedLedgerDiffAfterStopSlot
+                | Self::ReceivedTooEarly { .. }
+                | Self::InvalidProtocolVersion
+                | Self::MismatchedProtocolVersion
                 | Self::InvalidDeltaBlockChainProof
                 | Self::InvalidBodyReference { .. }
                 | Self::BodyProofUnavailable { .. }
@@ -347,6 +370,44 @@ mod tests {
         // The hash before the last body is a proof of its own.
         block.header.delta_block_chain_proof = (middle, [second].into_iter().collect());
         validate_delta_block_chain(&block.header).unwrap();
+    }
+
+    /// A block that only looks bad because of what its hash doesn't cover may
+    /// arrive intact from another peer.
+    #[test]
+    fn what_the_hash_does_not_cover_does_not_refuse_it_for_good() {
+        let honest = block();
+        let hash = |block: &MinaBlockBlockStableV2| block.header.protocol_state.try_hash().unwrap();
+        type Change = fn(&mut MinaBlockBlockStableV2);
+        let changes: [Change; 3] = [
+            |block| block.header.current_protocol_version.network = u64::MAX.into(),
+            |block| block.header.current_protocol_version.transaction = 1.into(),
+            |block| {
+                let version = &mut block.header.current_protocol_version;
+                version.network = (version.network.as_u64() + 1).into();
+            },
+        ];
+        for change in changes {
+            let mut changed = honest.clone();
+            change(&mut changed);
+            assert_eq!(hash(&changed), hash(&honest));
+            let changed = BlockWithHash::try_new(Arc::new(changed)).unwrap();
+            let error = validate_protocol_versions(&changed).unwrap_err();
+            assert!(!error.is_forever_invalid(), "{error:?}");
+        }
+        // Found before the body is known to be the header's.
+        let error = BlockPrevalidationError::NonEmptyStagedLedgerDiffAfterStopSlot;
+        assert!(!error.is_forever_invalid());
+        assert!(BlockPrevalidationError::BlockAfterStopSlot.is_forever_invalid());
+    }
+
+    #[test]
+    fn a_timestamp_that_does_not_fit_in_nanoseconds_is_the_last_one() {
+        let mut block = block();
+        let timestamp = &mut block.header.protocol_state.body.blockchain_state.timestamp;
+        timestamp.0 .0 = (i64::MAX as u64).into();
+        let block = BlockWithHash::try_new(Arc::new(block)).unwrap();
+        assert_eq!(u64::from(block.timestamp()), u64::MAX);
     }
 
     #[test]

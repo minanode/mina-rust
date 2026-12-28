@@ -49,7 +49,7 @@ use ledger::{
     Account, AccountId, BaseLedger, Database, Mask, TokenId,
 };
 use mina_core::{
-    block::{AppliedBlock, ArcBlockWithHash},
+    block::{prevalidate::BlockPrevalidationError, AppliedBlock, ArcBlockWithHash},
     bug_condition,
     constants::constraint_constants,
     snark::{Snark, SnarkJobId},
@@ -2394,17 +2394,22 @@ impl LedgerCtx {
                 },
             ));
         } else {
-            // OCaml skips this only for blocks loaded from its own persistence;
-            // here even catch-up blocks applied with `SkipVerification::All` and
-            // our own blocks are checked, as it costs little next to applying.
+            // Even catch-up blocks applied with `SkipVerification::All` and our
+            // own blocks are checked, as it costs little next to applying.
             let started = redux::Instant::now();
-            let body_result = crate::transition_frontier::body_reference::validate_body_reference(
+            let body_result = crate::transition_frontier::block_contents::validate_block_contents(
                 block.block.as_ref(),
             );
             self.send_event(LedgerEvent::Verification(
                 crate::verification::VerificationUpdate::Body {
                     block: crate::verification::BlockIdentity::new(&block),
-                    passed: body_result.is_ok(),
+                    // The other errors are found once the body is known to be
+                    // the header's.
+                    passed: !matches!(
+                        body_result,
+                        Err(BlockPrevalidationError::InvalidBodyReference { .. }
+                            | BlockPrevalidationError::BodyProofUnavailable { .. })
+                    ),
                     elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 },
             ));
@@ -4429,6 +4434,44 @@ mod tests {
             .copy_snarked_ledger_contents_for_sync(&[], block.snarked_ledger_hash().clone(), false)
             .unwrap());
         assert_eq!(ctx.sync.snarked_ledgers.len(), 1);
+    }
+
+    /// The blocks this node makes, and those of a restored chain, are checked
+    /// here alone, whatever verification is skipped.
+    #[test]
+    fn a_block_with_contents_that_no_block_may_hold_is_not_applied() {
+        let blocks = crate::persist::test_fixtures::mainnet_blocks();
+        let parent = blocks[0].clone();
+        let mut bad = (*blocks[1].block).clone();
+        let state = &mut bad.header.protocol_state.body.blockchain_state;
+        state.timestamp = v2::BlockTimeTimeStableV1(
+            v2::UnsignedExtendedUInt64Int64ForVersionTagsStableV1(u64::MAX.into()),
+        );
+        let block = ArcBlockWithHash::try_new(Arc::new(bad)).unwrap();
+        for skip_verification in [false, true] {
+            let mut ctx = LedgerCtx::default();
+            let response = LedgerRequest::write_for_tests(
+                &mut ctx,
+                LedgerWriteRequest::BlockApply {
+                    block: block.clone(),
+                    pred_block: AppliedBlock {
+                        block: parent.clone(),
+                        just_emitted_a_proof: false,
+                    },
+                    skip_verification,
+                    restored: false,
+                    body_validated: false,
+                },
+            );
+            let LedgerWriteResponse::BlockApply {
+                result: Err(BlockApplyError::InvalidBlock(error)),
+                ..
+            } = response
+            else {
+                panic!("expected an invalid block, got {response:?}");
+            };
+            assert!(error.contains("TimestampOutOfRange"), "{error}");
+        }
     }
 
     #[test]

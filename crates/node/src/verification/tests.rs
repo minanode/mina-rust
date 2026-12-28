@@ -87,6 +87,21 @@ fn short_circuit_does_not_invent_checks_or_keep_raw_errors() {
             CheckStatus::Passed,
             CheckStatus::Failed,
         ),
+        (
+            BlockPrevalidationError::TimestampOutOfRange {
+                timestamp: u64::MAX,
+            },
+            CheckStatus::Passed,
+            CheckStatus::Passed,
+        ),
+        (
+            BlockPrevalidationError::IllFormedCommand {
+                index: 0,
+                errors: vec!["raw-private-data".into()],
+            },
+            CheckStatus::Passed,
+            CheckStatus::Passed,
+        ),
     ] {
         let mut state = VerificationState::default();
         state.record(

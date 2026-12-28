@@ -519,11 +519,11 @@ impl State {
         };
 
         prevalidate_block(block, &genesis, cur_global_slot, allow_block_too_late)?;
-        // OCaml checks the body when it applies the block, as `block_apply`
-        // does. Checking it here too rejects a received block whose body
-        // doesn't match its header before its proof is verified, and without
+        // `block_apply` checks the contents of a block that comes another way.
+        // Checking them here rejects a received block before its proof is
+        // verified, and one whose body doesn't match its header without
         // marking its hash invalid (`is_forever_invalid`).
-        crate::transition_frontier::body_reference::validate_body_reference(block.block.as_ref())
+        crate::transition_frontier::block_contents::validate_block_contents(block.block.as_ref())
     }
 
     pub fn should_log_node_id(&self) -> bool {

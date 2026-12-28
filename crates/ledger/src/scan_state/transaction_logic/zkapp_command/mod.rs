@@ -17,7 +17,7 @@ use crate::{
             Amount, Balance, Fee, Length, Magnitude, MinMax, Nonce, Sgn, Signed, Slot, SlotSpan,
         },
         fee_excess::FeeExcess,
-        GenesisConstant, GENESIS_CONSTANT,
+        transaction_logic::well_formedness::{count_segments, ZkAppSize},
     },
     zkapps::checks::{ZkappCheck, ZkappCheckOps},
     AccountId, AuthRequired, ControlTag, MutableFp, MyCow, Permissions, SetVerificationKey,
@@ -39,6 +39,7 @@ use poseidon::hash::{
 };
 use rand::{seq::SliceRandom, Rng};
 use rayon::prelude::*;
+use std::collections::BTreeSet;
 
 pub mod from_applied_sequence;
 pub mod from_unapplied_sequence;
@@ -2789,6 +2790,11 @@ impl ZkAppCommand {
             })
     }
 
+    pub fn has_timing_update(&self) -> bool {
+        self.account_updates
+            .exists(|account_update| matches!(account_update.body.update.timing, SetOrKeep::Set(_)))
+    }
+
     pub fn is_incompatible_version(&self) -> bool {
         self.account_updates.exists(|account_update| {
             match &account_update.body.update.permissions {
@@ -2807,13 +2813,24 @@ impl ZkAppCommand {
         })
     }
 
-    /// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/mina_base/zkapp_command.ml#L1337-L1338>
-    fn zkapp_cost(
-        proof_segments: usize,
-        signed_single_segments: usize,
-        signed_pair_segments: usize,
-    ) -> usize {
-        proof_segments + signed_single_segments + signed_pair_segments
+    /// Whether the command would change one of these accounts so that a fee
+    /// transfer or a coinbase can no longer pay it.
+    pub fn stops_fees_to(&self, accounts: &BTreeSet<CompressedPubKey>) -> bool {
+        self.account_updates.exists(|account_update| {
+            let body = &account_update.body;
+            matches!(&body.update.permissions, SetOrKeep::Set(p) if !p.can_receive_fees())
+                && body.token_id.is_default()
+                && accounts.contains(&body.public_key)
+        })
+    }
+
+    /// A top-level account update has no parent, so it can't use a parent's
+    /// token.
+    pub fn has_invalid_call_forest(&self) -> bool {
+        self.account_updates
+            .0
+            .iter()
+            .any(|root| root.elt.account_update.body.may_use_token != MayUseToken::No)
     }
 
     /// Zkapp_command transactions are filtered using this predicate
@@ -2822,71 +2839,17 @@ impl ZkAppCommand {
     ///
     /// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/mina_base/zkapp_command.ml#L1344-L1423>
     pub fn valid_size(&self) -> Result<(), String> {
-        use crate::proofs::zkapp::group::{SegmentBasic, ZkappCommandIntermediateState};
-
-        let Self {
-            account_updates,
-            fee_payer: _,
-            memo: _,
-        } = self;
-
         let events_elements = |events: &[Event]| -> usize { events.iter().map(Event::len).sum() };
 
-        let mut n_account_updates = 0;
-        let (mut num_event_elements, mut num_action_elements) = (0, 0);
-
-        account_updates.fold((), |_, account_update| {
-            num_event_elements += events_elements(account_update.body.events.events());
-            num_action_elements += events_elements(account_update.body.actions.events());
-            n_account_updates += 1;
+        let mut has_proof = Vec::new();
+        let mut size = ZkAppSize::default();
+        self.account_updates.fold((), |_, account_update| {
+            size.event_elements += events_elements(account_update.body.events.events());
+            size.action_elements += events_elements(account_update.body.actions.events());
+            has_proof.push(matches!(account_update.authorization, Control::Proof(_)));
         });
-
-        let group = std::iter::repeat_n(((), (), ()), n_account_updates + 2) // + 2 to prepend two. See OCaml
-            .collect::<Vec<_>>();
-
-        let groups = crate::proofs::zkapp::group::group_by_zkapp_command_rev::<_, (), (), ()>(
-            [self],
-            vec![vec![((), (), ())], group],
-        );
-
-        let (mut proof_segments, mut signed_single_segments, mut signed_pair_segments) = (0, 0, 0);
-
-        for ZkappCommandIntermediateState { spec, .. } in &groups {
-            match spec {
-                SegmentBasic::Proved => proof_segments += 1,
-                SegmentBasic::OptSigned => signed_single_segments += 1,
-                SegmentBasic::OptSignedOptSigned => signed_pair_segments += 1,
-            }
-        }
-
-        let GenesisConstant {
-            max_zkapp_segment_per_transaction,
-            max_event_elements,
-            max_action_elements,
-            ..
-        } = GENESIS_CONSTANT;
-
-        let zkapp_cost_within_limit =
-            Self::zkapp_cost(proof_segments, signed_single_segments, signed_pair_segments)
-                <= max_zkapp_segment_per_transaction;
-        let valid_event_elements = num_event_elements <= max_event_elements;
-        let valid_action_elements = num_action_elements <= max_action_elements;
-
-        if zkapp_cost_within_limit && valid_event_elements && valid_action_elements {
-            return Ok(());
-        }
-
-        let err = [
-            (zkapp_cost_within_limit, "zkapp transaction too expensive"),
-            (valid_event_elements, "too many event elements"),
-            (valid_action_elements, "too many action elements"),
-        ]
-        .iter()
-        .filter(|(b, _s)| !b)
-        .map(|(_b, s)| s)
-        .join(";");
-
-        Err(err)
+        size.segments = count_segments(has_proof);
+        size.check()
     }
 
     /// <https://github.com/MinaProtocol/mina/blob/2ff0292b637684ce0372e7b8e23ec85404dc5091/src/lib/mina_base/zkapp_command.ml#L997>

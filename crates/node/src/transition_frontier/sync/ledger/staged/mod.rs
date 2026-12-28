@@ -212,7 +212,7 @@ impl StagedLedgerAuxAndPendingCoinbasesValidated {
         }
         valid
             .scan_state
-            .check_shape()
+            .validate(mina_core::constants::constraint_constants())
             .map_err(|error| format!("scan state: {error}"))?;
         Ok(valid)
     }
@@ -439,93 +439,33 @@ mod tests {
     /// union makes the staged ledger hash of the full scan state.
     #[test]
     fn lean_trees_from_two_relays_make_the_full_staged_ledger_hash() {
-        use mina_p2p_messages::binprot::BinProtRead;
-        use v2::{
-            ParallelScanJobStatusStableV1 as Status,
-            TransactionSnarkScanStateStableV2ScanStateTreesA as Tree,
-            TransactionSnarkScanStateStableV2ScanStateTreesAMergeT1 as MergeJob,
-            TransactionSnarkScanStateStableV2ScanStateTreesAMergeT1Full as Full,
+        use crate::persist::test_fixtures::{
+            captured_proof, done_fee_transfer, fill_tree, mainnet_blocks,
         };
 
-        let bytes =
-            include_bytes!("../../../../../../ledger/src/verifier/fixtures/mainnet-551267-1.bin");
-        let work = v2::TransactionSnarkWorkTStableV2::binprot_read(&mut bytes.as_slice()).unwrap();
-        let proof = match work.proofs {
-            v2::TransactionSnarkWorkTStableV2Proofs::One(proof) => proof,
-            v2::TransactionSnarkWorkTStableV2Proofs::Two((proof, _)) => proof,
-        };
-        // Tree `i`: its root merge job done with sequence number `i + 1`,
-        // and below it one job done and one waiting for its second proof,
-        // which is pending work and stays. Below those, a job with both
-        // proofs not merged yet, pending work too, marks the tree with
-        // sequence number `100 + i`, so that lean trees still differ.
-        let tree = |template: &Tree, i: u64| {
-            let Tree::Node {
-                depth,
-                value,
-                sub_tree,
-            } = template
-            else {
-                panic!("a scan state tree has merge nodes")
-            };
-            let done = |seq_no: u64| {
-                MergeJob::Full(Box::new(Full {
-                    left: proof.clone(),
-                    right: proof.clone(),
-                    seq_no: v2::ParallelScanSequenceNumberStableV1(seq_no.into()),
-                    status: Status::Done,
-                }))
-            };
-            let mut value = value.clone();
-            value[0].1 = done(i + 1);
-            let Tree::Node {
-                depth: sub_depth,
-                value: sub_value,
-                sub_tree: rest,
-            } = &**sub_tree
-            else {
-                panic!("a scan state tree has two levels of merge nodes")
-            };
-            let mut sub_value = sub_value.clone();
-            sub_value[0].1 = done(i + 1);
-            sub_value[1].1 = MergeJob::Part(Box::new(proof.clone()));
-            let Tree::Node {
-                depth: rest_depth,
-                value: rest_value,
-                sub_tree: leaves,
-            } = &**rest
-            else {
-                panic!("a scan state tree has three levels of merge nodes")
-            };
-            let mut rest_value = rest_value.clone();
-            rest_value[0].1 = MergeJob::Full(Box::new(Full {
-                left: proof.clone(),
-                right: proof.clone(),
-                seq_no: v2::ParallelScanSequenceNumberStableV1((100 + i).into()),
-                status: Status::Todo,
-            }));
-            Tree::Node {
-                depth: *depth,
-                value,
-                sub_tree: Box::new(Tree::Node {
-                    depth: *sub_depth,
-                    value: sub_value,
-                    sub_tree: Box::new(Tree::Node {
-                        depth: *rest_depth,
-                        value: rest_value,
-                        sub_tree: leaves.clone(),
-                    }),
-                }),
-            }
-        };
-
+        // The base jobs of each tree are done, and so are its merge jobs up
+        // to the first of the two below the root. Pending work stays: the
+        // second of those two, and the root job, which waits for its second
+        // proof. Tree `i` has sequence number `i + 1`, so that lean trees
+        // still differ.
         const TREES: usize = 5;
+        const LEAVES: usize = 128;
+        const COMPLETED: usize = 2 * LEAVES - 3;
+        let proof = captured_proof();
         let (wire, _) = parts();
         let mut full = (*wire).clone();
+        let state = mainnet_blocks()[0].header().protocol_state.clone();
+        let transfer = done_fee_transfer(&Account::rand(), 0, &state);
+        full.needed_blocks.push_back(state);
         let trees = &mut full.scan_state.scan_state.trees;
-        let template = trees.0.clone();
-        trees.0 = tree(&template, 0);
-        trees.1 = (1..TREES as u64).map(|i| tree(&template, i)).collect();
+        let tree = |i: usize| {
+            let mut tree = trees.0.clone();
+            let jobs = vec![transfer.clone(); LEAVES];
+            fill_tree(&mut tree, jobs, COMPLETED, &proof, i as u64 + 1);
+            tree
+        };
+        let (first, others) = (tree(0), (1..TREES).map(tree).collect());
+        *trees = (first, others);
         let (_, hash) = StagedLedgerAuxAndPendingCoinbasesValid::convert(&full).unwrap();
         assert!(StagedLedgerAuxAndPendingCoinbasesValidated::validate(
             &Arc::new(full.clone()),

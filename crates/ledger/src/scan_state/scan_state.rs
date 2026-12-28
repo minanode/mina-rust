@@ -2449,17 +2449,14 @@ impl ScanState {
         // the new proof, if there's one
         let old_proof_and_incomplete_zkapp_updates = self.incomplete_txns_from_recent_proof_tree();
 
-        let proof_opt = self
-            .scan_state
-            .update(transactions, work_list, |base| {
-                // TODO: This is for logs only, make it cleaner
-                match base.transaction_with_status.data {
-                    Transaction::Command(_) => 0,
-                    Transaction::FeeTransfer(_) => 1,
-                    Transaction::Coinbase(_) => 2,
-                }
-            })
-            .unwrap();
+        let proof_opt = self.scan_state.update(transactions, work_list, |base| {
+            // TODO: This is for logs only, make it cleaner
+            match base.transaction_with_status.data {
+                Transaction::Command(_) => 0,
+                Transaction::FeeTransfer(_) => 1,
+                Transaction::Coinbase(_) => 2,
+            }
+        })?;
 
         match proof_opt {
             None => Ok(None),
@@ -2508,10 +2505,26 @@ impl ScanState {
         }
     }
 
-    /// Checks the shape of the trees, which the scan state hash doesn't
-    /// cover ([`ParallelScan::check_shape`]). Every scan state this node or
-    /// OCaml builds has it; parts from a peer or a store must be checked.
-    pub fn check_shape(&self) -> Result<(), String> {
+    /// Checks the network's constants and the shape of the trees, which the
+    /// scan state hash doesn't cover ([`ParallelScan::check_shape`]). Every
+    /// scan state this node or OCaml builds passes; parts from a peer or a
+    /// store must be checked.
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/e0a6daa8c9144adb0d84cfa087d297958c1d1b3d/src/lib/parallel_scan/parallel_scan.ml#L1556-L1574>
+    pub fn validate(&self, constraint_constants: &ConstraintConstants) -> Result<(), String> {
+        let ConstraintConstants {
+            transaction_capacity_log_2,
+            work_delay,
+            ..
+        } = constraint_constants;
+        let max_base_jobs = 1u64 << transaction_capacity_log_2;
+        let (got_jobs, got_delay) = (self.scan_state.max_base_jobs, self.scan_state.delay);
+        if (got_jobs, got_delay) != (max_base_jobs, *work_delay) {
+            return Err(format!(
+                "max_base_jobs {got_jobs} and delay {got_delay}, \
+                 but expected {max_base_jobs} and {work_delay}"
+            ));
+        }
         self.scan_state.check_shape()
     }
 
@@ -3024,6 +3037,20 @@ mod long_run_tests {
 #[cfg(test)]
 mod status_404_metrics_tests {
     use super::*;
+
+    /// A scan state with other constants than the network's.
+    #[test]
+    fn a_scan_state_of_another_capacity_or_delay_is_refused() {
+        let ours = mina_core::constants::constraint_constants();
+        let validate = |capacity, delay| ScanState::create(delay, capacity).validate(ours);
+        let (capacity, delay) = (ours.transaction_capacity_log_2, ours.work_delay);
+        assert_eq!(validate(capacity, delay), Ok(()));
+        for (capacity, delay) in [(capacity - 1, delay), (capacity, delay + 1)] {
+            let error = validate(capacity, delay).unwrap_err();
+            assert!(error.contains("but expected 128 and 2"), "{error}");
+        }
+    }
+
     #[test]
     fn empty_tree_matches_ocaml_metrics() {
         // OCaml Parallel_scan.empty 8 work_delay: one tree, eight base

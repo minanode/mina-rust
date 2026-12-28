@@ -12,6 +12,7 @@ use mina_signer::{CompressedPubKey, Signature};
 use mina_tree::{
     scan_state::{
         currency::{Amount, Balance, Fee, Length, Magnitude, Nonce, Sgn, Signed, Slot},
+        scan_state::transaction_snark::OneOrTwo,
         transaction_logic::{
             protocol_state::{EpochData, EpochLedger, ProtocolStateView},
             signed_command::{
@@ -24,7 +25,8 @@ use mina_tree::{
                 CallForest, ClosedInterval, Control, Events, FeePayer, FeePayerBody, MayUseToken,
                 OrIgnore, Preconditions, SetOrKeep, Update, ZkAppCommand, ZkAppPreconditions,
             },
-            Memo, Transaction, TransactionFailure, TransactionStatus, UserCommand,
+            Coinbase, CoinbaseFeeTransfer, FeeTransfer, Memo, SingleFeeTransfer, Transaction,
+            TransactionFailure, TransactionStatus, UserCommand,
         },
     },
     sparse_ledger::SparseLedger,
@@ -836,5 +838,128 @@ fn valid_while_bounds_are_inclusive() {
             want,
             "[{lower}, {upper}] at {slot}"
         );
+    }
+}
+
+// Signed amounts equal to zero.
+
+/// An account update with a balance change of negative zero needs no `send`
+/// permission: OCaml's `Signed.equal` takes both zeros as equal, and the wire
+/// format keeps the sign.
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/currency/currency.ml#L420-L426>
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/transaction_logic/zkapp_command_logic.ml#L1513-L1526>
+#[test]
+fn a_negative_zero_balance_change_needs_no_permission() {
+    let not_permitted = only_failure(1, 1, TransactionFailure::UpdateNotPermittedBalance);
+    for (change, want) in [
+        (amount(Sgn::Pos, 0), vec![]),
+        (amount(Sgn::Neg, 0), vec![]),
+        (amount(Sgn::Neg, 1), not_permitted),
+    ] {
+        let (alice, bob) = (key(), key());
+        let mut ledger = ledger(&[(&alice, 10 * MINA), (&bob, MINA)]);
+        let mut update = body(&bob);
+        update.balance_change = change;
+        let applied = apply(
+            &mut ledger,
+            10,
+            &[zkapp(command(&alice, 0, vec![none_given(update)]))],
+        );
+        // The last case also leaves an excess, which OCaml reports too.
+        let failures: Vec<Vec<_>> = failures(&applied[0])
+            .into_iter()
+            .map(|entry| {
+                entry
+                    .into_iter()
+                    .filter(|f| *f != TransactionFailure::InvalidFeeExcess)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(failures, want, "{change:?}");
+    }
+}
+
+/// Two credits of 2^63 wrap the excess to zero. OCaml's `add_flagged` makes
+/// that a positive zero, so the overflow is the only failure.
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/currency/currency.ml#L491-L506>
+#[test]
+fn an_excess_that_wraps_to_zero_only_overflows() {
+    let half = amount(Sgn::Neg, 1 << 63);
+    assert_eq!(half.add_flagged(half), (amount(Sgn::Pos, 0), true));
+
+    let (alice, bob, carol) = (key(), key(), key());
+    let mut ledger = ledger(&[(&alice, 10 * MINA), (&bob, MINA), (&carol, MINA)]);
+    let credit = |pk| {
+        let mut body = body(pk);
+        body.balance_change = amount(Sgn::Pos, 1 << 63);
+        none_given(body)
+    };
+    let command = command(&alice, 0, vec![credit(&bob), credit(&carol)]);
+    let applied = apply(&mut ledger, 10, &[zkapp(command)]);
+    assert_eq!(
+        failures(&applied[0]),
+        only_failure(2, 2, TransactionFailure::LocalExcessOverflow)
+    );
+}
+
+// Coinbases and fee transfers.
+
+/// A coinbase or fee transfer to an account that others can't access fails,
+/// even if anyone may send to it, as OCaml's `has_permission_to_receive`
+/// needs both permissions. The amount is burned.
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/transaction_logic/mina_transaction_logic.ml#L1899-L1920>
+#[test]
+fn coinbases_and_fee_transfers_need_the_access_permission() {
+    let coinbase = |receiver: &CompressedPubKey, fee_transfer: Option<&CompressedPubKey>| {
+        let fee_transfer =
+            fee_transfer.map(|pk| CoinbaseFeeTransfer::create(pk.clone(), Fee::from_u64(MINA)));
+        let amount = Amount::from_u64(720 * MINA);
+        Transaction::Coinbase(Coinbase::create(amount, receiver.clone(), fee_transfer).unwrap())
+    };
+    let single = |pk: &CompressedPubKey| {
+        SingleFeeTransfer::create(pk.clone(), Fee::from_u64(MINA), TokenId::default())
+    };
+    let one = |pk| FeeTransfer::of_singles(OneOrTwo::One(single(pk))).unwrap();
+    let two = |a, b| FeeTransfer::of_singles(OneOrTwo::Two((single(a), single(b)))).unwrap();
+
+    let (open, closed) = (key(), key());
+    let failed = || vec![TransactionFailure::UpdateNotPermittedBalance];
+    let cases = [
+        // The transaction, its failures, what each account gets. A coinbase's
+        // fee transfer comes before its receiver, as OCaml's `append_entry` puts it.
+        (coinbase(&closed, None), vec![failed()], 0, 0),
+        (coinbase(&open, None), vec![], 720, 0),
+        (
+            coinbase(&open, Some(&closed)),
+            vec![failed(), vec![]],
+            719,
+            0,
+        ),
+        (coinbase(&closed, Some(&open)), vec![vec![], failed()], 1, 0),
+        (Transaction::FeeTransfer(one(&closed)), vec![failed()], 0, 0),
+        (Transaction::FeeTransfer(one(&open)), vec![], 1, 0),
+        (
+            Transaction::FeeTransfer(two(&open, &closed)),
+            vec![vec![], failed()],
+            1,
+            0,
+        ),
+    ];
+    for (transaction, want, open_gets, closed_gets) in cases {
+        let mut ledger = ledger(&[(&open, MINA), (&closed, MINA)]);
+        let mut restricted = account(&ledger, &closed).unwrap();
+        restricted.permissions.access = AuthRequired::Signature;
+        assert_eq!(restricted.permissions.receive, AuthRequired::None);
+        set_account(&mut ledger, *restricted);
+
+        let applied = apply(&mut ledger, 10, &[transaction.clone()]);
+        assert_eq!(failures(&applied[0]), want, "{transaction:?}");
+        for (pk, gets) in [(&open, open_gets), (&closed, closed_gets)] {
+            assert_eq!(
+                account(&ledger, pk).unwrap().balance,
+                Balance::from_u64((1 + gets) * MINA),
+                "{transaction:?}"
+            );
+        }
     }
 }

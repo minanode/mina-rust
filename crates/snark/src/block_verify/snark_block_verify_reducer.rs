@@ -83,7 +83,7 @@ pub fn reducer<State, Action>(
                         error: error.clone(),
                     };
 
-                    Some((callback, (block_hash, error.clone())))
+                    Some((callback, (block_hash, *req_id, error.clone())))
                 } else {
                     None
                 }
@@ -110,7 +110,7 @@ pub fn reducer<State, Action>(
                         time: meta.time(),
                         block: block.clone(),
                     };
-                    Some((callback, block_hash))
+                    Some((callback, (block_hash, *req_id)))
                 } else {
                     None
                 }
@@ -119,8 +119,8 @@ pub fn reducer<State, Action>(
             // Dispatch
             let dispatcher = state_context.into_dispatcher();
 
-            if let Some((callback, block_hash)) = callback_and_arg {
-                dispatcher.push_callback(callback, block_hash);
+            if let Some((callback, args)) = callback_and_arg {
+                dispatcher.push_callback(callback, args);
             }
 
             dispatcher.push(SnarkBlockVerifyAction::Finish { req_id: *req_id });

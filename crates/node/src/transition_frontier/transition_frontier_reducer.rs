@@ -354,13 +354,19 @@ impl TransitionFrontierState {
             }
             TransitionFrontierAction::SyncFailed { error, .. } => {
                 match error {
-                    SyncError::BlockApplyFailed(block, _) => {
+                    SyncError::BlockApplyFailed(block, _) | SyncError::BlockInvalid(block, _) => {
                         state.blacklist.insert(block.hash().clone(), block.height());
+                        state.candidates.refuse_chain(block);
                     }
                     // Our store's fault, not the block's (R20 D5).
                     SyncError::RestoredBlockApplyFailed(..) => {}
                 }
-                state.sync = TransitionFrontierSyncState::Synced { time: meta.time() };
+                // Without a frontier, as after a ledger recovery, only a sync
+                // from the start can follow.
+                state.sync = match state.best_chain.is_empty() {
+                    true => TransitionFrontierSyncState::Idle,
+                    false => TransitionFrontierSyncState::Synced { time: meta.time() },
+                };
                 state.prefetch.reset();
             }
             TransitionFrontierAction::GenesisLedgersLoadInit => {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mina_p2p_messages::v2::StateHash;
 use serde::{Deserialize, Serialize};
@@ -64,8 +64,9 @@ impl TransitionFrontierCandidateStatus {
         matches!(self, Self::Prevalidated)
     }
 
-    pub fn is_snark_verify_pending(&self) -> bool {
-        matches!(self, Self::SnarkVerifyPending { .. })
+    /// Whether the proof is being verified by this request.
+    pub fn is_snark_verify_pending(&self, id: SnarkBlockVerifyId) -> bool {
+        matches!(self, Self::SnarkVerifyPending { req_id, .. } if *req_id == id)
     }
 
     pub fn is_snark_verify_success(&self) -> bool {
@@ -140,19 +141,53 @@ pub struct TransitionFrontierCandidatesState {
     /// Maintains an ordered list of transition frontier Candidates,
     /// ordered using consensus rules worst to best.
     ordered: BTreeSet<TransitionFrontierCandidateState>,
-    /// Candidate block hashes, which failed either the prevalidation
-    /// or block proof verification. We move them here so that they
-    /// consume less memory while still preventing us from triggering
-    /// revalidation for an invalid block if we receive it on p2p again.
+    /// Candidate block hashes, which failed the prevalidation. We move them
+    /// here so that they consume less memory while still preventing us from
+    /// triggering revalidation for an invalid block if we receive it on p2p
+    /// again.
     invalid: BTreeMap<StateHash, u32>,
+    /// Blocks that failed to sync, and the candidates found to build on one,
+    /// each with the height of the block that failed.
+    #[serde(default)]
+    refused: BTreeMap<StateHash, u32>,
     /// When a peer first sent us a best tip, its answer to our request or a
     /// gossiped block, a genesis block included: OCaml's first message, which
     /// makes its node online (F-dash3).
     #[serde(default)]
     pub(super) first_peer_best_tip: Option<redux::Timestamp>,
+    /// The blocks whose proof failed verification, oldest first, as
+    /// `BlockWithHash::proof_digest`. The block's hash doesn't cover its
+    /// proof, so only these copies are refused: anyone can send a good block
+    /// with a bad proof.
+    #[serde(default)]
+    invalid_proofs: VecDeque<[u8; 32]>,
+    /// The peers whose best tip was a copy of this block that failed
+    /// prevalidation when it was considered after another's proof failed,
+    /// oldest first. Its body is hashed for that, so once is enough.
+    #[serde(default)]
+    bad_best_tips: VecDeque<(PeerId, StateHash)>,
+}
+
+/// Adds an item, in place of the oldest one if there are `max`.
+fn push_bounded<T>(items: &mut VecDeque<T>, item: T, max: usize) {
+    if items.len() >= max {
+        items.pop_front();
+    }
+    items.push_back(item);
 }
 
 impl TransitionFrontierCandidatesState {
+    /// How many bad proofs to remember: any peer can send any number. A copy
+    /// whose proof is forgotten is only verified again.
+    ///
+    /// It is more than the copies that are considered when one fails, 100 in
+    /// the gossip cache and those of `RETRY_PEERS`, so none is tried twice.
+    const INVALID_PROOFS: usize = 1024;
+    /// How many peers' best tips are considered when a proof fails.
+    pub(super) const RETRY_PEERS: usize = 512;
+    /// How many of `bad_best_tips` to remember, more than `RETRY_PEERS`.
+    const BAD_BEST_TIPS: usize = 1024;
+
     pub fn memory_debug_len(&self) -> usize {
         self.ordered.len()
     }
@@ -167,7 +202,15 @@ impl TransitionFrontierCandidatesState {
     }
 
     pub fn contains(&self, hash: &StateHash) -> bool {
-        self.invalid.contains_key(hash) || self.get(hash).is_some()
+        self.invalid.contains_key(hash)
+            || self.refused.contains_key(hash)
+            || self.get(hash).is_some()
+    }
+
+    /// Whether the copy of a block with this `BlockWithHash::proof_digest`
+    /// failed verification.
+    pub(super) fn is_proof_invalid(&self, digest: &[u8; 32]) -> bool {
+        self.invalid_proofs.contains(digest)
     }
 
     pub(super) fn get(&self, hash: &StateHash) -> Option<&TransitionFrontierCandidateState> {
@@ -188,6 +231,13 @@ impl TransitionFrontierCandidatesState {
         });
     }
 
+    /// Removes candidates by what they are, not by their place in the order.
+    /// Consensus can prefer A to B, B to C and C to A, and a search in that
+    /// order can miss a candidate that is there.
+    fn remove(&mut self, is_removed: impl Fn(&TransitionFrontierCandidateState) -> bool) {
+        self.ordered.retain(|s| !is_removed(s));
+    }
+
     fn update(
         &mut self,
         hash: &StateHash,
@@ -196,7 +246,7 @@ impl TransitionFrontierCandidatesState {
         let Some(state) = self.get(hash).cloned() else {
             return false;
         };
-        self.ordered.remove(&state);
+        self.remove(|s| s.block.hash() == hash);
         self.ordered.insert(update(state));
         true
     }
@@ -212,6 +262,30 @@ impl TransitionFrontierCandidatesState {
         })
     }
 
+    /// Drops the candidate and refuses its proof, but not its hash.
+    pub(super) fn invalidate_proof(&mut self, hash: &StateHash) {
+        let Some(block) = self.get(hash).map(|s| s.block.clone()) else {
+            return;
+        };
+        self.invalidate(hash, false);
+        self.add_invalid_proof(block.proof_digest());
+    }
+
+    fn add_invalid_proof(&mut self, digest: [u8; 32]) {
+        push_bounded(&mut self.invalid_proofs, digest, Self::INVALID_PROOFS);
+    }
+
+    /// Whether this peer's copy of the block failed prevalidation.
+    pub(super) fn is_best_tip_bad(&self, peer_id: &PeerId, hash: &StateHash) -> bool {
+        let mut bad = self.bad_best_tips.iter();
+        bad.any(|(bad_peer, bad_hash)| bad_peer == peer_id && bad_hash == hash)
+    }
+
+    pub(super) fn add_bad_best_tip(&mut self, peer_id: PeerId, hash: StateHash) {
+        let bad = (peer_id, hash);
+        push_bounded(&mut self.bad_best_tips, bad, Self::BAD_BEST_TIPS);
+    }
+
     pub(super) fn invalidate(&mut self, hash: &StateHash, is_forever_invalid: bool) {
         self.ordered.retain(|s| {
             if s.block.hash() == hash {
@@ -225,6 +299,85 @@ impl TransitionFrontierCandidatesState {
         });
     }
 
+    /// Refuses the candidates that build on this block, which failed to sync.
+    ///
+    /// Only the best candidate is synced to. One that can't be, because the
+    /// block is in its chain, would hide the best chain that can.
+    pub fn refuse_chain(&mut self, block: &ArcBlockWithHash) {
+        self.refused.insert(block.hash().clone(), block.height());
+        self.drop_refused();
+    }
+
+    /// Refuses the tip of a chain whose root breaks a rule, the blocks between,
+    /// and what builds on any of them.
+    pub(super) fn refuse_tip(
+        &mut self,
+        tip: &StateHash,
+        (between, root): &(Vec<StateHash>, ArcBlockWithHash),
+    ) {
+        for hash in between.iter().chain([tip]) {
+            self.refuse(hash.clone(), root.height());
+        }
+        self.refuse_chain(root);
+    }
+
+    fn refuse(&mut self, hash: StateHash, failed_height: u32) {
+        let height = self.refused.entry(hash).or_default();
+        *height = failed_height.max(*height);
+    }
+
+    /// Drops the candidates known to build on a refused block. To be called
+    /// when a candidate becomes one to sync to, or its chain becomes known.
+    pub(super) fn drop_refused(&mut self) {
+        loop {
+            // Anyone can make up a tip whose proof isn't verified, and the
+            // blocks between. Once it is, this is called again.
+            let dropped: Vec<_> = self
+                .ordered
+                .iter()
+                .filter(|s| s.status.is_snark_verify_success())
+                .flat_map(|s| self.refused_part(s))
+                .collect();
+            if dropped.is_empty() {
+                return;
+            }
+            // A candidate between the block that failed and one dropped here
+            // may lack a chain proof of its own.
+            for (hash, failed_height) in dropped {
+                self.refuse(hash, failed_height);
+            }
+            let refused = std::mem::take(&mut self.refused);
+            self.remove(|s| refused.contains_key(s.block.hash()));
+            self.refused = refused;
+        }
+    }
+
+    /// The part of a candidate's chain known to be refused, up to the candidate
+    /// itself. Each block comes with the height of the last one that failed to
+    /// sync up to there.
+    ///
+    /// Once the chain's root is past that block, the node can bootstrap to the
+    /// chain, in case the block failed through a fault of ours.
+    fn refused_part(&self, candidate: &TransitionFrontierCandidateState) -> Vec<(StateHash, u32)> {
+        let block = &candidate.block;
+        let k = block.constants().k.as_u32();
+        let known = candidate.chain_proof.iter();
+        let chain = known
+            .flat_map(|(hashes, root)| [root.hash()].into_iter().chain(hashes))
+            .chain([block.pred_hash(), block.hash()]);
+        let mut last_failed = None;
+        chain
+            .filter_map(|hash| {
+                let failed_height = self.refused.get(hash).copied().filter(|failed_height| {
+                    let is_in_chain = failed_height.saturating_add(k) >= candidate.height();
+                    is_in_chain || hash == block.hash()
+                });
+                last_failed = last_failed.max(failed_height);
+                last_failed.map(|failed_height| (hash.clone(), failed_height))
+            })
+            .collect()
+    }
+
     pub(super) fn set_chain_proof(
         &mut self,
         hash: &StateHash,
@@ -236,14 +389,20 @@ impl TransitionFrontierCandidatesState {
         })
     }
 
-    pub(super) fn prune(&mut self) {
+    /// Drops what no longer matters with this best tip of ours.
+    pub(super) fn prune(&mut self, best_tip: &ArcBlockWithHash) {
+        let (height, k) = (best_tip.height(), best_tip.constants().k.as_u32());
+        self.refused
+            .retain(|_, failed| failed.saturating_add(k) >= height);
+
         let mut has_reached_best_candidate = false;
         let Some(best_candidate_hash) = self.best_verified().map(|s| s.block.hash().clone()) else {
             return;
         };
 
         // prune all blocks that are worse(consensus-wise) than the best
-        // verified candidate.
+        // verified candidate, except those better than our best tip: they are
+        // next in line if the best candidate's chain is refused.
         self.ordered.retain(|s| {
             if s.block.hash() == &best_candidate_hash {
                 // prune all invalid block hashes which are for older
@@ -255,6 +414,12 @@ impl TransitionFrontierCandidatesState {
             }
 
             has_reached_best_candidate
+                || consensus_take(
+                    best_tip.consensus_state(),
+                    s.block.consensus_state(),
+                    best_tip.hash(),
+                    s.block.hash(),
+                )
         });
     }
 
@@ -478,6 +643,24 @@ mod tests {
                 .find(|n| PeerId::from_bytes([*n; 32]) == id)
                 .expect("a test peer")
         })
+    }
+
+    #[test]
+    fn only_so_many_bad_proofs_are_remembered() {
+        let mut candidates = TransitionFrontierCandidatesState::new();
+        let limit = TransitionFrontierCandidatesState::INVALID_PROOFS;
+        let digest = |n: usize| {
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&n.to_le_bytes());
+            digest
+        };
+        for n in 0..=limit {
+            candidates.add_invalid_proof(digest(n));
+        }
+        assert_eq!(candidates.invalid_proofs.len(), limit);
+        // The oldest is forgotten.
+        assert!(!candidates.is_proof_invalid(&digest(0)));
+        assert!((1..=limit).all(|n| candidates.is_proof_invalid(&digest(n))));
     }
 
     #[test]

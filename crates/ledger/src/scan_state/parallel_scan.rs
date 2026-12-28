@@ -688,10 +688,10 @@ where
         jobs: &[Data],
         update_level: u64,
         jobs_split: &FunJobs,
-    ) -> Result<(Self, Option<R>), ()>
+    ) -> Result<(Self, Option<R>), String>
     where
-        FunMerge: Fn(&[Data], u64, &M) -> Result<(M, Option<R>), ()>,
-        FunBase: Fn(&[Data], B) -> Result<B, ()>,
+        FunMerge: Fn(&[Data], u64, &M) -> Result<(M, Option<R>), String>,
+        FunBase: Fn(&[Data], B) -> Result<B, String>,
         FunWeight: Fn(&M) -> (Weight, Weight),
         FunJobs: Fn((Weight, Weight), &[Data]) -> (&[Data], &[Data]),
         Data: Clone,
@@ -914,8 +914,8 @@ impl<BaseJob, MergeJob> ParallelScan<BaseJob, MergeJob> {
 
     /// Checks that the trees have the shape `empty` and `update` give them:
     /// one to `max_trees` trees, each a complete tree of depth
-    /// `ceil_log2(max_base_jobs)`, its merge nodes before its leaves. The
-    /// scan state hash doesn't cover that shape. It hashes the jobs that
+    /// `ceil_log2(max_base_jobs)`, its merge nodes before its leaves, and its
+    /// jobs in order. The scan state hash doesn't cover that shape. It hashes the jobs that
     /// aren't done one after another, whatever tree they are in, so trees cut
     /// differently, or more trees holding only done jobs, make the same hash.
     /// Such trees can fail to rebuild a staged ledger, or make a later
@@ -957,8 +957,81 @@ impl<BaseJob, MergeJob> ParallelScan<BaseJob, MergeJob> {
                     "tree {index} is not a complete tree of depth {depth}"
                 ));
             }
+            if !tree.has_jobs_in_order(leaves) {
+                return Err(format!("the jobs of tree {index} are out of order"));
+            }
         }
         Ok(())
+    }
+}
+
+impl<BaseJob, MergeJob> Tree<base::Base<BaseJob>, merge::Merge<MergeJob>> {
+    /// How far through its jobs a tree is: the number of base jobs added, plus
+    /// the number of jobs completed. A completed base job leaves a proof, and
+    /// a completed merge job replaces two proofs with one, so the jobs
+    /// completed are twice the completed base jobs, less the proofs still to
+    /// be merged.
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/e0a6daa8c9144adb0d84cfa087d297958c1d1b3d/src/lib/parallel_scan/parallel_scan.ml#L744-L766>
+    fn progress(&self) -> i64 {
+        self.values
+            .iter()
+            .map(|value| match value {
+                Value::Node(merge) => match &merge.job {
+                    merge::Job::Empty => 0,
+                    merge::Job::Part(_) => -1,
+                    merge::Job::Full(record) if record.state.is_done() => 0,
+                    merge::Job::Full(_) => -2,
+                },
+                Value::Leaf(base) => match &base.job {
+                    base::Job::Empty => 0,
+                    base::Job::Full(record) if record.state.is_done() => 3,
+                    base::Job::Full(_) => 1,
+                },
+            })
+            .sum()
+    }
+
+    /// Whether a complete tree with this many leaves is as `update` leaves it
+    /// after some number of jobs: base jobs are added from left to right, then
+    /// the jobs on each level are completed from left to right, starting from
+    /// the base jobs. A completed merge job may be `Empty`, as serialization
+    /// drops it.
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/e0a6daa8c9144adb0d84cfa087d297958c1d1b3d/src/lib/parallel_scan/parallel_scan.ml#L768-L813>
+    fn has_jobs_in_order(&self, leaves: usize) -> bool {
+        let progress = self.progress();
+        let leaves = leaves as i64;
+        // The jobs to the left of this position on a level of `width` jobs are
+        // completed. It is outside of the level when none of its jobs, or all
+        // of them, are.
+        let completed = |width: i64| progress - 3 * leaves + 2 * width;
+
+        let in_order = self.values.iter().enumerate().all(|(index, value)| {
+            let first = index as i64 + 1;
+            // The level's jobs start at `width - 1`, with `width` a power of 2.
+            let width = 1i64 << first.ilog2();
+            let position = first - width;
+            let is_completed = position < completed(width);
+            match value {
+                Value::Node(merge) => {
+                    let proofs = completed(2 * width) - 2 * position;
+                    match &merge.job {
+                        merge::Job::Empty => is_completed || proofs <= 0,
+                        merge::Job::Part(_) => proofs == 1,
+                        merge::Job::Full(record) if record.state.is_done() => is_completed,
+                        merge::Job::Full(_) => !is_completed && proofs >= 2,
+                    }
+                }
+                Value::Leaf(base) => match &base.job {
+                    base::Job::Empty => position >= progress,
+                    base::Job::Full(record) if record.state.is_done() => is_completed,
+                    base::Job::Full(_) => !is_completed && position < progress,
+                },
+            }
+        });
+        // Completing the root's job removes the tree.
+        in_order && completed(1) <= 0
     }
 }
 
@@ -979,11 +1052,11 @@ where
         update_level: u64,
         sequence_no: SequenceNumber,
         lens: WeightLens,
-    ) -> Result<(Self, Option<MergeJob>), ()> {
+    ) -> Result<(Self, Option<MergeJob>), String> {
         let add_merges = |jobs: &[Job<BaseJob, MergeJob>],
                           current_level: u64,
                           merge_job: &merge::Merge<MergeJob>|
-         -> Result<(merge::Merge<MergeJob>, Option<MergeJob>), ()> {
+         -> Result<(merge::Merge<MergeJob>, Option<MergeJob>), String> {
             use merge::{
                 Job::{Empty, Full, Part},
                 Record,
@@ -1057,14 +1130,14 @@ where
                         ((w1, w2), Empty)
                     }
                     (xs, m) => {
-                        panic!(
+                        return Err(format!(
                             "Got {} jobs when updating level {} and when one of the merge \
                              nodes at level {} is {:?}",
                             xs.len(),
                             update_level,
                             current_level,
                             m
-                        );
+                        ));
                     }
                 };
 
@@ -1117,16 +1190,14 @@ where
                         None,
                     )),
                     // ([], m) => Ok(((weight, m), None)),
-                    (xs, m) => {
-                        panic!(
-                            "Got {} jobs when updating level {} and when one of the merge \
-                             nodes at level {} is {:?}",
-                            xs.len(),
-                            update_level,
-                            current_level,
-                            m
-                        );
-                    }
+                    (xs, m) => Err(format!(
+                        "Got {} jobs when updating level {} and when one of the merge \
+                         nodes at level {} is {:?}",
+                        xs.len(),
+                        update_level,
+                        current_level,
+                        m
+                    )),
                 }
             } else if update_level > 0 && (current_level < update_level - 1) {
                 // Update the job count for all the level above
@@ -1199,15 +1270,13 @@ where
                         job: Full(b),
                     })
                 }
-                (xs, d) => {
-                    panic!(
-                        "Got {} jobs when updating level {} and when one of the base nodes \
-                         is {:?}",
-                        xs.len(),
-                        update_level,
-                        d
-                    );
-                }
+                (xs, d) => Err(format!(
+                    "Got {} jobs when updating level {} and when one of the base nodes \
+                     is {:?}",
+                    xs.len(),
+                    update_level,
+                    d
+                )),
             }
         };
 
@@ -1941,7 +2010,7 @@ where
     fn add_merge_jobs(
         &mut self,
         completed_jobs: &[MergeJob],
-    ) -> Result<Option<(MergeJob, Vec<BaseJob>)>, ()> {
+    ) -> Result<Option<(MergeJob, Vec<BaseJob>)>, String> {
         fn take<T>(slice: &[T], n: usize) -> &[T] {
             slice.get(..n).unwrap_or(slice)
         }
@@ -1962,10 +2031,13 @@ where
         let merge_jobs: Vec<_> = completed_jobs.iter().cloned().map(Job::Merge).collect();
         let jobs_required = self.work_for_tree(WorkForTree::Current);
 
-        assert!(
-            merge_jobs.len() <= jobs_required.len(),
-            "More work than required"
-        );
+        if merge_jobs.len() > jobs_required.len() {
+            return Err(format!(
+                "More work than required: Required- {} got- {}",
+                jobs_required.len(),
+                merge_jobs.len()
+            ));
+        }
 
         let curr_tree = &self.trees[0];
         let to_be_updated_trees = &self.trees[1..];
@@ -2069,7 +2141,7 @@ where
         &mut self,
         data: Vec<BaseJob>,
         base_kind: impl Fn(&BaseJob) -> usize,
-    ) -> Result<(), ()> {
+    ) -> Result<(), String> {
         if data.is_empty() {
             return Ok(());
         }
@@ -2081,12 +2153,21 @@ where
         let base_jobs: Vec<_> = data.into_iter().map(Job::Base).collect();
         let available_space = tree.available_space() as usize;
 
-        assert!(
-            data_len <= available_space,
-            "Data count ({}) exceeded available space ({})",
-            data_len,
-            available_space
-        );
+        if data_len > available_space {
+            return Err(format!(
+                "Data count ({data_len}) exceeded available space ({available_space})"
+            ));
+        }
+
+        // OCaml: <https://github.com/MinaProtocol/mina/blob/3b57829f2a8f6028d7c487ab5532900e626f84e3/src/lib/parallel_scan/parallel_scan.ml#L1256-L1267>
+        let outstanding = self.work_for_tree(WorkForTree::Current).len().div_ceil(2);
+        let remaining_space = available_space - data_len;
+        if outstanding > remaining_space {
+            return Err(format!(
+                "Insufficient jobs: {outstanding} outstanding for the current tree \
+                 exceeds the remaining space ({remaining_space})"
+            ));
+        }
 
         // println!(
         //     "base_jobs={:?} available_space={:?} depth={:?}",
@@ -2102,7 +2183,7 @@ where
                 self.curr_job_seq_no.clone(),
                 WeightLens::Base,
             )
-            .expect("Error while adding a base job to the tree");
+            .map_err(|e| format!("Error while adding base jobs to the tree: {e}"))?;
 
         let bases = tree.base_jobs();
         let nbase = bases.len();
@@ -2254,7 +2335,7 @@ where
         data: Vec<BaseJob>,
         completed_jobs: Vec<MergeJob>,
         base_kind: impl Fn(&BaseJob) -> usize,
-    ) -> Result<Option<(MergeJob, Vec<BaseJob>)>, ()> {
+    ) -> Result<Option<(MergeJob, Vec<BaseJob>)>, String> {
         fn split<T>(slice: &[T], n: usize) -> (&[T], &[T]) {
             (
                 slice.get(..n).unwrap_or(slice),
@@ -2264,12 +2345,12 @@ where
 
         let data_count = data.len() as u64;
 
-        assert!(
-            data_count <= self.max_base_jobs,
-            "Data count ({}) exceeded maximum ({})",
-            data_count,
-            self.max_base_jobs
-        );
+        if data_count > self.max_base_jobs {
+            return Err(format!(
+                "Data count ({}) exceeded maximum ({})",
+                data_count, self.max_base_jobs
+            ));
+        }
 
         let required_jobs_count = self
             .work_for_next_update(data_count)
@@ -2283,14 +2364,11 @@ where
 
             // println!("required={:?} got={:?}", required, got);
 
-            let max_base_jobs = self.max_base_jobs as usize;
-            assert!(
-                !(got < required && data.len() > max_base_jobs - required + got),
-                "Insufficient jobs (Data count {}): Required- {} got- {}",
-                data_count,
-                required,
-                got
-            )
+            if lacks_work(data.len(), self.max_base_jobs as usize, required, got) {
+                return Err(format!(
+                    "Insufficient jobs (Data count {data_count}): Required- {required} got- {got}"
+                ));
+            }
         }
 
         let delay = self.delay + 1;
@@ -2318,6 +2396,14 @@ where
 
         let required_jobs_for_current_tree =
             work(&self.trees[1..], delay, self.max_base_jobs).len();
+        // OCaml: <https://github.com/MinaProtocol/mina/blob/10417b969acfb579df6107cb51756f9a2d611c25/src/lib/parallel_scan/parallel_scan.ml#L1391-L1399>
+        if data_count >= available_space && completed_jobs.len() < required_jobs_for_current_tree {
+            return Err(format!(
+                "Data ({data_count}) fills the current tree with {} of its \
+                 {required_jobs_for_current_tree} jobs",
+                completed_jobs.len()
+            ));
+        }
         let (jobs1, jobs2) = split(&completed_jobs, required_jobs_for_current_tree);
 
         // println!(
@@ -2348,22 +2434,27 @@ where
             self.acc.clone_from(&result_opt);
         };
 
-        assert!(
-            self.trees.len() <= self.max_trees() as usize,
-            "Tree list length ({}) exceeded maximum ({})",
-            self.trees.len(),
-            self.max_trees()
-        );
+        if self.trees.len() > self.max_trees() as usize {
+            return Err(format!(
+                "Tree list length ({}) exceeded maximum ({})",
+                self.trees.len(),
+                self.max_trees()
+            ));
+        }
 
         Ok(result_opt)
     }
 
+    /// Fails where OCaml's `update` does. After an error the scan state may be
+    /// partly updated, so callers must drop it.
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/parallel_scan/parallel_scan.ml#L1345-L1425>
     pub fn update(
         &mut self,
         data: Vec<BaseJob>,
         completed_jobs: Vec<MergeJob>,
         base_kind: impl Fn(&BaseJob) -> usize,
-    ) -> Result<Option<(MergeJob, Vec<BaseJob>)>, ()> {
+    ) -> Result<Option<(MergeJob, Vec<BaseJob>)>, String> {
         self.update_helper(data, completed_jobs, base_kind)
     }
 
@@ -2565,6 +2656,18 @@ where
             tree.jobs_on_level(depth, level)
         })
         .collect()
+}
+
+/// Whether `got` bundles of work are too few of the `required` ones to add this
+/// much data to `space` places. OCaml subtracts `required` from the space,
+/// which can be less: that is negative there and would wrap here.
+///
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/a58f371aed8dd8a2471a5b544751885e1a7b0360/src/lib/parallel_scan/parallel_scan.ml#L1459-L1467>
+pub(crate) fn lacks_work(data: usize, space: usize, required: usize, got: usize) -> bool {
+    got < required
+        && space
+            .checked_sub(required - got)
+            .is_none_or(|room| data > room)
 }
 
 fn work<'a, BaseJob, MergeJob, I>(
@@ -2806,11 +2909,13 @@ mod tests {
             more.check_shape(),
             Err(format!("14 trees, not 1 to {}", more.max_trees()))
         );
-        let update = std::panic::catch_unwind(|| {
-            let mut more = more.clone();
-            let _ = more.update(vec![1], vec![], |_| 0);
-        });
-        assert!(update.is_err(), "an update of more trees than it leaves");
+        assert_eq!(
+            more.clone().update(vec![1], vec![], |_| 0),
+            Err(format!(
+                "Tree list length (14) exceeded maximum ({})",
+                more.max_trees()
+            ))
+        );
 
         let mut misplaced = state.clone();
         let mut values: Vec<_> = misplaced.trees[0].values.iter().cloned().collect();
@@ -2819,6 +2924,201 @@ mod tests {
             values: values.into(),
         };
         assert!(misplaced.check_shape().is_err());
+
+        // Nor does the hash see which jobs of a level are done.
+        for _ in 0..2 {
+            state.update(vec![1; 8], vec![], |_| 0).unwrap();
+        }
+        state.update(vec![1; 6], vec![1; 6], |_| 0).unwrap();
+        assert_eq!(state.check_shape(), Ok(()));
+        let mut swapped = state.clone();
+        let oldest = swapped.trees.len() - 1;
+        let mut values: Vec<_> = swapped.trees[oldest].values.iter().cloned().collect();
+        values.swap(7 + 5, 7 + 6);
+        swapped.trees[oldest] = Tree {
+            values: values.into(),
+        };
+        assert_eq!(hash(&swapped), hash(&state));
+        assert_eq!(
+            swapped.check_shape(),
+            Err(format!("the jobs of tree {oldest} are out of order"))
+        );
+    }
+
+    /// Every tree of four base jobs, against the ones `update` can leave.
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/e0a6daa8c9144adb0d84cfa087d297958c1d1b3d/src/lib/parallel_scan/parallel_scan.ml#L768-L813>
+    #[test]
+    fn only_trees_that_jobs_in_order_leave_are_accepted() {
+        const LEAVES: usize = 4;
+        const NODES: usize = 2 * LEAVES - 1;
+        // Merge jobs are Empty, Part, Todo or Done, and base jobs Empty, Todo
+        // or Done.
+        const EMPTY: usize = 0;
+        const PART: usize = 1;
+        const TODO: usize = 2;
+        const DONE: usize = 3;
+        let tree = |jobs: &[usize; NODES]| -> Tree<base::Base<i64>, merge::Merge<i64>> {
+            let weight = Weight { base: 0, merge: 0 };
+            let record = |job: usize| match job {
+                TODO => JobStatus::Todo,
+                DONE => JobStatus::Done,
+                _ => unreachable!(),
+            };
+            let seq_no = SequenceNumber::new(1);
+            let values: Vec<_> = jobs
+                .iter()
+                .enumerate()
+                .map(|(index, job)| {
+                    if index < LEAVES - 1 {
+                        Value::Node(merge::Merge {
+                            weight: (weight.clone(), weight.clone()),
+                            job: match *job {
+                                EMPTY => merge::Job::Empty,
+                                PART => merge::Job::Part(1),
+                                job => merge::Job::Full(merge::Record {
+                                    left: 1,
+                                    right: 1,
+                                    seq_no: seq_no.clone(),
+                                    state: record(job),
+                                }),
+                            },
+                        })
+                    } else {
+                        Value::Leaf(base::Base {
+                            weight: weight.clone(),
+                            job: match *job {
+                                EMPTY => base::Job::Empty,
+                                job => base::Job::Full(base::Record {
+                                    job: 1,
+                                    seq_no: seq_no.clone(),
+                                    state: record(job),
+                                }),
+                            },
+                        })
+                    }
+                })
+                .collect();
+            Tree {
+                values: values.into(),
+            }
+        };
+
+        // What is left after each job, with done merges as they are and as
+        // serialization leaves them.
+        let mut expected = BTreeSet::new();
+        let mut jobs = [EMPTY; NODES];
+        let mut keep = |jobs: &[usize; NODES]| {
+            let done: Vec<_> = (0..LEAVES - 1).filter(|i| jobs[*i] == DONE).collect();
+            for dropped in 0..1 << done.len() {
+                let mut jobs = *jobs;
+                for (bit, index) in done.iter().enumerate() {
+                    if dropped & (1 << bit) != 0 {
+                        jobs[*index] = EMPTY;
+                    }
+                }
+                expected.insert(jobs);
+            }
+        };
+        keep(&jobs);
+        for leaf in LEAVES - 1..NODES {
+            jobs[leaf] = TODO;
+            keep(&jobs);
+        }
+        for level in (1..=2).rev() {
+            for index in btree::range_at_depth(level) {
+                jobs[index] = DONE;
+                let parent = btree::parent(index).unwrap();
+                jobs[parent] = if jobs[parent] == EMPTY { PART } else { TODO };
+                keep(&jobs);
+            }
+        }
+
+        let mut accepted = BTreeSet::new();
+        let kinds = |index| if index < LEAVES - 1 { 4 } else { 3 };
+        let count: usize = (0..NODES).map(kinds).product();
+        for mut n in 0..count {
+            let mut jobs = [EMPTY; NODES];
+            for (index, job) in jobs.iter_mut().enumerate() {
+                *job = match (n % kinds(index), kinds(index)) {
+                    (0, 3) => EMPTY,
+                    (kind, 3) => kind + 1,
+                    (kind, _) => kind,
+                };
+                n /= kinds(index);
+            }
+            if tree(&jobs).has_jobs_in_order(LEAVES) {
+                accepted.insert(jobs);
+            }
+        }
+        assert_eq!(count, 5184);
+        assert_eq!(accepted, expected);
+    }
+
+    #[test]
+    fn more_required_work_than_places_is_too_much_for_no_data_too() {
+        // As OCaml's `got < required && data > space - required + got`.
+        for (data, space, required, got) in itertools::iproduct!(0..6, 0..6, 0..9, 0..9) {
+            let [d, s, r, g] = [data, space, required, got].map(|n: usize| n as i64);
+            let expected = g < r && d > s - r + g;
+            assert_eq!(lacks_work(data, space, required, got), expected);
+        }
+        assert!(lacks_work(0, 128, 129, 0));
+        assert!(!lacks_work(0, 128, 129, 1));
+        assert!(lacks_work(usize::MAX, usize::MAX, 2, 1));
+    }
+
+    /// A block must do the jobs of the tree it fills. Otherwise they stay
+    /// behind, and no later block can do them.
+    #[test]
+    fn data_that_fills_a_tree_needs_all_its_jobs() {
+        // Eight places in a tree. The fourth tree opens the first one's jobs.
+        let mut state = ParallelScan::<i64, i64>::empty(8, 2);
+        for _ in 0..3 {
+            state.update(vec![1; 8], vec![], |_| 0).unwrap();
+        }
+        assert_eq!(state.work_for_tree(WorkForTree::Current).len(), 8);
+        let update = |state: &ParallelScan<i64, i64>, data: usize, jobs: usize| {
+            let mut state = state.clone();
+            state
+                .update(vec![1; data], vec![1; jobs], |_| 0)
+                .map(|_| state)
+        };
+
+        // A bundle of two jobs for each two places.
+        let mut state = update(&state, 6, 6).unwrap();
+        assert_eq!(state.partition_if_overflowing().first, (2, 2));
+        assert_eq!(state.check_shape(), Ok(()));
+
+        // Half of a bundle counts as one, but leaves a job undone.
+        for data in 2..=3 {
+            assert_eq!(
+                update(&state, data, 1).map(|_| ()),
+                Err(format!(
+                    "Data ({data}) fills the current tree with 1 of its 2 jobs"
+                ))
+            );
+        }
+        assert_eq!(update(&state, 2, 2).unwrap().check_shape(), Ok(()));
+        // The last place can wait for the bundle.
+        assert!(update(&state, 1, 0).is_ok());
+
+        // One place can't take two bundles.
+        state = ParallelScan::<i64, i64>::empty(8, 2);
+        for _ in 0..3 {
+            state.update(vec![1; 8], vec![], |_| 0).unwrap();
+        }
+        let state = update(&state, 6, 4).unwrap();
+        assert_eq!(state.partition_if_overflowing().first, (2, 4));
+        assert_eq!(
+            update(&state, 1, 0).map(|_| ()),
+            Err(
+                "Insufficient jobs: 2 outstanding for the current tree exceeds \
+                 the remaining space (1)"
+                    .into()
+            )
+        );
+        assert!(update(&state, 1, 2).is_ok());
     }
 
     #[test]

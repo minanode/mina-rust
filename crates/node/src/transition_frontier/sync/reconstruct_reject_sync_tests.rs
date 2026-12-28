@@ -7,7 +7,16 @@
 use std::time::Duration;
 
 use ledger::{
-    scan_state::{currency::Balance, pending_coinbase::PendingCoinbase, scan_state::ScanState},
+    scan_state::{
+        currency::{Balance, Signed},
+        fee_excess::FeeExcess,
+        pending_coinbase::PendingCoinbase,
+        scan_state::{
+            transaction_snark::{LedgerProof, Registers, Statement},
+            ScanState,
+        },
+        transaction_logic::local_state::LocalState,
+    },
     staged_ledger::hash::StagedLedgerHash,
     Account, AccountId, BaseLedger, Mask, TokenId,
 };
@@ -29,7 +38,9 @@ use crate::{
         },
         P2pAction, PeerId,
     },
-    persist::test_fixtures::{done_fee_transfer, hash_of, leaves_mut, mainnet_blocks},
+    persist::test_fixtures::{
+        captured_proof, done_fee_transfer, fill_tree, hash_of, mainnet_blocks,
+    },
     transition_frontier::sync::{
         ledger::staged::{
             PeerStagedLedgerPartsFetchState as PartsRpc, StagedLedgerAuxAndPendingCoinbasesValid,
@@ -80,8 +91,9 @@ impl Fixture {
         self.parts_in_trees(fee, 1)
     }
 
-    /// The same with `trees` scan state trees: the transfer in the first,
-    /// the others empty.
+    /// The same with `trees` scan state trees. The first holds the transfer,
+    /// then transfers of nothing, all done and merged but for its last two
+    /// proofs. The others are empty.
     pub(super) fn parts_in_trees(
         &self,
         fee: u64,
@@ -100,10 +112,32 @@ impl Fixture {
         for _ in 1..trees {
             scan_state.scan_state.trees.1.push_back(empty.clone());
         }
-        leaves_mut(&mut scan_state.scan_state.trees.0)[0] =
-            done_fee_transfer(&self.receiver, fee, &self.state);
+        let transfer = |fee| done_fee_transfer(&self.receiver, fee, &self.state);
+        let mut jobs = vec![transfer(0); 1 << constants.transaction_capacity_log_2];
+        jobs[0] = transfer(fee);
         let mut pending_coinbase = PendingCoinbase::create(constants.pending_coinbase_depth);
         let staged_ledger_hash = hash_of(&staged);
+        // The two proofs must connect, and end at the staged ledger.
+        let root = staged_ledger_hash.to_field().unwrap();
+        let registers = Registers {
+            first_pass_ledger: root,
+            second_pass_ledger: root,
+            pending_coinbase_stack: pending_coinbase.latest_stack(false),
+            local_state: LocalState::empty(),
+        };
+        let mut proof = LedgerProof::try_from(&captured_proof()).unwrap();
+        proof.0.statement = Statement {
+            source: registers.clone(),
+            target: registers,
+            connecting_ledger_left: root,
+            connecting_ledger_right: root,
+            supply_increase: Signed::zero(),
+            fee_excess: FeeExcess::empty(),
+            sok_digest: proof.0.statement.sok_digest,
+        };
+        let last_job = 2 * jobs.len() - 2;
+        let tree = &mut scan_state.scan_state.trees.0;
+        fill_tree(tree, jobs, last_job, &(&proof).into(), 1);
         let hash = StagedLedgerHash::of_aux_ledger_and_coinbase_hash(
             ScanState::try_from(&scan_state).unwrap().hash(),
             staged_ledger_hash.to_field().unwrap(),
@@ -366,7 +400,9 @@ fn parts_with_more_scan_state_trees_than_a_scan_state_has_are_invalid() {
         scan_state.hash(),
         ScanState::try_from(&parts.scan_state).unwrap().hash()
     );
-    assert!(scan_state.check_shape().is_err());
+    assert!(scan_state
+        .validate(mina_core::constants::constraint_constants())
+        .is_err());
 
     assert!(!Validated::validate(&tampered, &hash).is_valid());
     assert!(Validated::validate(&parts, &hash).is_valid());

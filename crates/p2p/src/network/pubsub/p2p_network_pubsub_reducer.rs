@@ -600,9 +600,10 @@ impl P2pNetworkPubsubState {
 
                 let new_message_state = match &content {
                     GossipNetMessageV2::NewState(block) => {
-                        let block_hash = block.try_hash()?;
+                        let block = BlockWithHash::try_new(block.clone())?;
                         P2pNetworkPubsubMessageCacheMessage::PreValidatedBlockMessage {
-                            block_hash,
+                            proof_digest: block.proof_digest(),
+                            block_hash: block.hash,
                             message,
                             peer_id,
                             time,
@@ -1376,6 +1377,7 @@ mod tests {
             id,
             P2pNetworkPubsubMessageCacheMessage::PreValidatedBlockMessage {
                 block_hash: block.try_hash().unwrap(),
+                proof_digest: [0; 32],
                 message: msg,
                 peer_id: peer(),
                 time,
@@ -1383,6 +1385,50 @@ mod tests {
         );
         state.respond_to_iwant_requests(&peer(), &[request], time);
         assert!(state.clients[&peer()].message.publish.is_empty());
+    }
+
+    #[test]
+    fn only_the_copy_with_the_verified_proof_is_forwarded() {
+        let block = mesa_block();
+        let time = slot_start(&block);
+        let hash = block.try_hash().unwrap();
+        let mut copy = (*block).clone();
+        let proof = std::sync::Arc::make_mut(&mut copy.header.protocol_state_proof);
+        let messages = &mut proof.0.statement.messages_for_next_step_proof;
+        messages.challenge_polynomial_commitments.pop_back();
+        let copy = std::sync::Arc::new(copy);
+        assert_eq!(copy.try_hash().unwrap(), hash);
+        // Whichever comes first in the cache.
+        for blocks in [[&block, &copy], [&copy, &block]] {
+            let mut state = state_with_client();
+            let ids = [0, 1].map(|n: usize| {
+                let message = message(blocks[n].clone(), n as u64);
+                let id = compute_message_id(&message).unwrap();
+                state.mcache.map.insert(
+                    id,
+                    P2pNetworkPubsubMessageCacheMessage::PreValidatedBlockMessage {
+                        block_hash: hash.clone(),
+                        proof_digest: [n as u8; 32],
+                        message,
+                        peer_id: peer(),
+                        time,
+                    },
+                );
+                id
+            });
+            for (block, id) in blocks.iter().zip(ids) {
+                let found = state.mcache.block_message_id(&hash, &block.header);
+                assert_eq!(found, Some(id));
+            }
+            for (id, _, digest) in state.mcache.block_copies(&hash) {
+                let copy = state.mcache.prevalidated_block(&id).unwrap();
+                assert_eq!(&copy.block, blocks[digest[0] as usize]);
+            }
+            assert_eq!(state.mcache.block_copies(&hash).count(), 2);
+            state.mcache.remove_message(ids[1]);
+            let found = state.mcache.block_message_id(&hash, &blocks[1].header);
+            assert_eq!(found, None);
+        }
     }
 
     #[test]

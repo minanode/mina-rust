@@ -194,7 +194,11 @@ impl redux::EnablingCondition<crate::State> for TransitionFrontierAction {
                 sync.best_tip().is_some_and(|b| b.hash() == best_tip.hash())
                     && sync
                         .block_state(error.failed_block().hash())
-                        .is_some_and(|s| s.is_apply_error())
+                        .is_some_and(|s| match error {
+                            SyncError::BlockInvalid(..) => s.fetch_pending_hash().is_some(),
+                            SyncError::BlockApplyFailed(..)
+                            | SyncError::RestoredBlockApplyFailed(..) => s.is_apply_error(),
+                        })
             }
             TransitionFrontierAction::PrefetchPoll => {
                 state.p2p.ready().is_some()

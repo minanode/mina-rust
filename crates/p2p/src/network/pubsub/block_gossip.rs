@@ -155,6 +155,16 @@ impl BlockGossipState {
         }
     }
 
+    /// Whether the message is a block with exactly this header.
+    pub fn has_header(message: &pb::Message, header: &v2::MinaBlockHeaderStableV2) -> bool {
+        // As in `from_message`, the header is what a block starts with.
+        let Some([_, _, _, _, _, _, _, _, 0, block @ ..]) = message.data.as_deref() else {
+            return false;
+        };
+        let read = v2::MinaBlockHeaderStableV2::binprot_read(&mut &block[..]);
+        read.is_ok_and(|read| read == *header)
+    }
+
     pub fn is_block(message: &pb::Message) -> bool {
         matches!(BlockGossip::from_message(message), Ok(Some(_)))
     }

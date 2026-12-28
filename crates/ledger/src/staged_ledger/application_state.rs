@@ -33,10 +33,16 @@ impl CommandSelection {
             return false;
         }
         if is_zkapp && self.zkapps_remaining == 0 {
-            self.skipped_fee_payers.insert(fee_payer);
+            self.skip(fee_payer);
             return false;
         }
         !self.skipped_fee_payers.contains(&fee_payer)
+    }
+
+    /// Leaves out a command, and with it the fee payer's later ones, whose
+    /// nonces follow it.
+    pub(super) fn skip(&mut self, fee_payer: AccountId) {
+        self.skipped_fee_payers.insert(fee_payer);
     }
 
     /// Only an accepted first pass consumes space, including commands whose

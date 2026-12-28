@@ -74,7 +74,7 @@ pub enum LedgerWriteRequest {
         /// hash mismatch is an error, not a panic.
         #[serde(default)]
         restored: bool,
-        /// True when `validate_body_reference` already succeeded on P2P receive.
+        /// True when `validate_block_contents` already succeeded on P2P receive.
         #[serde(default)]
         body_validated: bool,
     },

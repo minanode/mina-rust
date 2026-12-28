@@ -279,7 +279,7 @@ The protocol version that the blocks this node produces propose, as NN.NN.NN (tr
 
 The proposal is a signal to other nodes and activates nothing. Peers reject a block that proposes transaction version 0, and an archive database stores no part above 2147483647, so the node refuses to start with either. There is no value that proposes nothing.
 
-Default: `4.0.1`. Environment: `MINA_PROPOSED_PROTOCOL_VERSION`.
+Default: `4.0.6`. Environment: `MINA_PROPOSED_PROTOCOL_VERSION`.
 
 ### SNARK work
 

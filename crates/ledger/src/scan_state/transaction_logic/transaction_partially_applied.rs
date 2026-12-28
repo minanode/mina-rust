@@ -938,7 +938,10 @@ pub enum AccountState {
 #[derive(Debug)]
 struct HasPermissionToReceive(bool);
 
-/// <https://github.com/MinaProtocol/mina/blob/2ee6e004ba8c6a0541056076aab22ea162f7eb3a/src/lib/transaction_logic/mina_transaction_logic.ml#L1852>
+/// Whether a fee transfer or a coinbase can pay the account, which takes both
+/// its `access` and its `receive` permission.
+///
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/ccaf27997d1b6a49799aa94ee5789b17fd750d71/src/lib/transaction_logic/mina_transaction_logic.ml#L1900-L1920>
 fn has_permission_to_receive<L>(
     ledger: &mut L,
     receiver_account_id: &AccountId,
@@ -946,7 +949,6 @@ fn has_permission_to_receive<L>(
 where
     L: LedgerIntf,
 {
-    use crate::PermissionTo::*;
     use AccountState::*;
 
     let init_account = Account::initialize(receiver_account_id);
@@ -954,13 +956,13 @@ where
     match ledger.location_of_account(receiver_account_id) {
         None => {
             // new account, check that default permissions allow receiving
-            let perm = init_account.has_permission_to(ControlTag::NoneGiven, Receive);
+            let perm = init_account.has_permission_to_receive();
             (Box::new(init_account), Added, HasPermissionToReceive(perm))
         }
         Some(location) => match ledger.get(&location) {
             None => panic!("Ledger location with no account"),
             Some(receiver_account) => {
-                let perm = receiver_account.has_permission_to(ControlTag::NoneGiven, Receive);
+                let perm = receiver_account.has_permission_to_receive();
                 (receiver_account, Existed, HasPermissionToReceive(perm))
             }
         },

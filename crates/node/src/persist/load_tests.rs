@@ -1516,6 +1516,127 @@ fn a_block_body_that_does_not_match_its_header_is_damage() {
     }
 }
 
+/// A stored block that holds what no block may hold is damage, the root
+/// included: the node must not start from a chain that others refuse.
+#[test]
+fn a_stored_block_with_contents_that_no_block_may_hold_is_damage() {
+    let late: fn(&mut v2::MinaBlockBlockStableV2) = |block| {
+        block.header.protocol_state.body.blockchain_state.timestamp = v2::BlockTimeTimeStableV1(
+            v2::UnsignedExtendedUInt64Int64ForVersionTagsStableV1(u64::MAX.into()),
+        );
+    };
+    fn with_its_body_reference(block: &mut v2::MinaBlockBlockStableV2) {
+        let body_reference =
+            ledger::staged_ledger::validate_block::block_body_hash(&block.body.staged_ledger_diff);
+        let state = &mut block.header.protocol_state.body.blockchain_state;
+        state.body_reference = body_reference.unwrap();
+    }
+    let failed: fn(&mut v2::MinaBlockBlockStableV2) = |block| {
+        let diff = &mut block.body.staged_ledger_diff.diff.0;
+        let status = diff.internal_command_statuses.iter_mut().next();
+        *status.expect("a coinbase") = v2::MinaBaseTransactionStatusStableV2::Failed(
+            v2::MinaBaseTransactionStatusFailureCollectionStableV1(List::new()),
+        );
+        with_its_body_reference(block);
+    };
+    let miscounted: fn(&mut v2::MinaBlockBlockStableV2) = |block| {
+        let diff = &mut block.body.staged_ledger_diff.diff.0;
+        diff.internal_command_statuses
+            .pop_back()
+            .expect("a coinbase");
+        with_its_body_reference(block);
+    };
+    // Stores a chain of this length with the block at this place changed.
+    let load = |len: usize, at: usize, change: fn(&mut v2::MinaBlockBlockStableV2)| {
+        let stored = Stored::new(8, len);
+        let mut blocks: Vec<ArcBlockWithHash> = Vec::new();
+        for (index, block) in stored.blocks.iter().enumerate() {
+            let mut block = (*block.block).clone();
+            if index == at {
+                change(&mut block);
+            }
+            // The blocks after the changed one build on it.
+            if let Some(parent) = blocks.last() {
+                block.header.protocol_state.previous_state_hash = parent.hash().clone();
+                block.header.delta_block_chain_proof = (parent.hash().clone(), List::new());
+            }
+            blocks.push(ArcBlockWithHash::try_new(Arc::new(block)).unwrap());
+        }
+        let mem = MemBackend::new();
+        reopened(&mem)
+            .checkpoint(stored.write_with(&blocks))
+            .unwrap();
+        load_from(&mem, Some(stored.tip_slot()))
+    };
+    for (len, at, change, error) in [
+        (4, 0, late, "TimestampOutOfRange"),
+        (4, 3, late, "TimestampOutOfRange"),
+        (1, 0, late, "TimestampOutOfRange"),
+        (4, 3, failed, "FailedInternalCommand"),
+        // The replay finds this in the blocks after the root.
+        (4, 0, miscounted, "InvalidTransactions"),
+        (1, 0, miscounted, "InvalidTransactions"),
+    ] {
+        let reason = discarded(load(len, at, change));
+        assert!(reason.contains(error), "{len} blocks, block {at}: {reason}");
+    }
+    // OCaml accepts a root whose coinbase failed, so the node may have started
+    // from one.
+    for len in [4, 1] {
+        restored(load(len, 0, failed));
+    }
+}
+
+/// The blocks and the root staged ledger that a node stored pass these checks.
+/// Needs a copy of its frontier store:
+///
+/// ```text
+/// MINA_PERSIST_FRONTIER=<store>/<chain id>/frontier \
+///     cargo test --release -p mina-node --lib a_nodes_stored_frontier -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "needs a copy of a frontier store in MINA_PERSIST_FRONTIER"]
+fn a_nodes_stored_frontier_passes_the_checks_of_its_contents() {
+    use crate::{
+        p2p::channels::rpc::StagedLedgerAuxAndPendingCoinbases as Parts,
+        transition_frontier::block_contents::{validate_block_contents, validate_root_contents},
+    };
+    use mina_p2p_messages::binprot::BinProtRead;
+
+    let dir = std::env::var("MINA_PERSIST_FRONTIER").expect("MINA_PERSIST_FRONTIER");
+    let (mut blocks, mut parts, mut proposed) = (0, 0, std::collections::BTreeMap::new());
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("block-") {
+            let bytes = std::fs::read(&path).unwrap();
+            let block = v2::MinaBlockBlockStableV2::binprot_read(&mut bytes.as_slice()).unwrap();
+            // Any of them can be the root of a chain.
+            for check in [validate_block_contents, validate_root_contents] {
+                check(&block).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            }
+            let version = block
+                .header
+                .proposed_protocol_version_opt
+                .as_ref()
+                .map(|v| {
+                    let part = |part: &mina_p2p_messages::number::UInt64| part.as_u64();
+                    (part(&v.transaction), part(&v.network), part(&v.patch))
+                });
+            *proposed.entry(version).or_insert(0) += 1;
+            blocks += 1;
+        } else if name.starts_with("parts-") {
+            let bytes = std::fs::read(&path).unwrap();
+            let read = Parts::binprot_read(&mut bytes.as_slice()).unwrap();
+            let scan_state = ScanState::try_from(&read.scan_state).unwrap();
+            scan_state.validate(constraint_constants()).unwrap();
+            parts += 1;
+        }
+    }
+    assert!(blocks > 0 && parts > 0);
+    eprintln!("{blocks} blocks and {parts} scan states; versions proposed: {proposed:?}");
+}
+
 /// A block of another chain (another genesis state hash) is damage.
 #[test]
 fn a_stored_block_of_another_genesis_is_damage() {

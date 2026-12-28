@@ -113,7 +113,7 @@ use super::{
 };
 use crate::{
     p2p::channels::rpc::StagedLedgerAuxAndPendingCoinbases,
-    transition_frontier::body_reference::validate_body_reference,
+    transition_frontier::block_contents::{validate_block_contents, validate_root_contents},
 };
 
 /// After this many unfinished restores of one generation, only its snarked
@@ -1150,18 +1150,21 @@ pub(crate) fn hold_referenced_accounts(staged: &Mask, scan_state: &ScanState) ->
 }
 
 /// The checks of a received block that don't depend on the time
-/// (`prevalidate_block` less its timing check), and its body against its
-/// header, for every stored block, the root included (the replay applies only
+/// (`prevalidate_block` less its timing check), and those of its contents, for
+/// every stored block, the root included (the replay applies only
 /// the blocks after it).
 fn check_blocks(
     chain: &[&ArcBlockWithHash],
     genesis: Option<&ArcBlockWithHash>,
     control: &LoadControl,
 ) -> Result<(), Failure> {
-    chain.par_iter().try_for_each(|block| {
+    chain.par_iter().enumerate().try_for_each(|(index, block)| {
         control.check()?;
         let check = || -> Result<(), prevalidate::BlockPrevalidationError> {
-            validate_body_reference(&block.block)?;
+            match index {
+                0 => validate_root_contents(&block.block)?,
+                _ => validate_block_contents(&block.block)?,
+            }
             prevalidate::validate_stop_slots(block, mina_core::constants::stop_slots())?;
             prevalidate::validate_delta_block_chain(block.header())?;
             prevalidate::validate_protocol_versions(block)?;
@@ -1280,7 +1283,7 @@ fn decode_parts(
         .map_err(|error| corrupt(format!("scan state: {error:?}")))?;
     // Not covered by the staged ledger hash gate.
     scan_state
-        .check_shape()
+        .validate(mina_core::constants::constraint_constants())
         .map_err(|error| corrupt(format!("scan state: {error}")))?;
     let pending_coinbase: PendingCoinbase = (&parts.pending_coinbase)
         .try_into()

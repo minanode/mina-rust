@@ -236,6 +236,17 @@ pub mod with_valid_signatures_and_proofs {
             first.iter().chain(second).cloned().collect()
         }
 
+        /// The status of the first coinbase or fee transfer that fails.
+        pub fn failed_internal_command(&self) -> Option<&TransactionStatus> {
+            let (first, second) = &self.diff;
+            let second = second.iter().flat_map(|d| &d.internal_command_statuses);
+            first
+                .internal_command_statuses
+                .iter()
+                .chain(second)
+                .find(|status| status.is_failed())
+        }
+
         /// <https://github.com/MinaProtocol/mina/blob/05c2f73d0f6e4f1341286843814ce02dcb3919e0/src/lib/staged_ledger_diff/diff.ml#L373>
         pub fn forget_proof_checks(self) -> super::with_valid_signatures::Diff {
             let d1 = self.diff.0;

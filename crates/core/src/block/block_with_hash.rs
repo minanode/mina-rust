@@ -1,4 +1,4 @@
-use mina_p2p_messages::{bigint::InvalidBigInt, v2};
+use mina_p2p_messages::{bigint::InvalidBigInt, binprot::BinProtWrite, v2};
 use redux::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,18 @@ impl<T: AsRef<Block>> BlockWithHash<T> {
 
     pub fn hash(&self) -> &BlockHash {
         &self.hash
+    }
+
+    /// Tells copies of a block with different proofs apart, as the block's hash
+    /// doesn't cover its proof.
+    pub fn proof_digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut bytes = Vec::new();
+        let proof = &self.header().protocol_state_proof;
+        (self.hash.binprot_write(&mut bytes))
+            .and_then(|()| proof.binprot_write(&mut bytes))
+            .expect("writing to a `Vec` doesn't fail");
+        Sha256::digest(&bytes).into()
     }
 
     pub fn pred_hash(&self) -> &BlockHash {
@@ -324,6 +336,7 @@ fn global_slot_diff(header: &BlockHeader) -> u32 {
         .saturating_sub(s.global_slot())
 }
 
+/// A block may hold more milliseconds than fit here as nanoseconds.
 fn timestamp(header: &BlockHeader) -> Timestamp {
     let ms = header
         .protocol_state
@@ -331,7 +344,7 @@ fn timestamp(header: &BlockHeader) -> Timestamp {
         .blockchain_state
         .timestamp
         .as_u64();
-    Timestamp::new(ms * 1_000_000)
+    Timestamp::new(ms.saturating_mul(1_000_000))
 }
 
 fn genesis_timestamp(header: &BlockHeader) -> Timestamp {

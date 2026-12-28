@@ -858,6 +858,33 @@ fn gossip_and_pulls_obey_fee_permission_and_reference_checks_before_verification
     }
 }
 
+/// A block can't pay a prover whose key is no curve point.
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/lib/network_pool/snark_pool.ml#L436-L446>
+#[test]
+fn work_with_an_invalid_prover_key_is_refused() {
+    let mut key = mina_signer::CompressedPubKey {
+        x: 0u64.into(),
+        is_odd: false,
+    };
+    while ledger::decompress_pk(&key).is_some() {
+        key.x += mina_curves::pasta::Fp::from(1u64);
+    }
+    for pulled in [false, true] {
+        let mut work = one_and_two_work().remove(0);
+        work.fee = v2::CurrencyFeeStableV1(1_000_000_000.into());
+        work.snarker = (&key).into();
+        let mut store = store_with_job(&work.to_wire().unwrap());
+        edit_state(&mut store, |state| state.snark_pool.prover_accounts.clear());
+        store.service.account = Ok(ProverAccount::Missing);
+        receive(&mut store, &work, pulled);
+        assert_eq!(store.service.account_requests.len(), 1);
+        assert!(store.service.batches.is_empty());
+        let stats = &store.state().snark_pool.admission_stats;
+        assert_eq!(stats.invalid_prover_key, 1);
+        assert_eq!(stats.candidates, 0);
+    }
+}
+
 #[test]
 fn bootstrap_work_is_dropped_and_not_replayed_after_sync() {
     for fee in [0u64, 1_000_000_000] {

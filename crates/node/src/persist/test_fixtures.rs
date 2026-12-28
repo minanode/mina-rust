@@ -75,6 +75,16 @@ pub fn mainnet_blocks() -> Vec<ArcBlockWithHash> {
         .collect()
 }
 
+/// A transaction snark from mainnet.
+pub fn captured_proof() -> v2::LedgerProofProdStableV2 {
+    let bytes = include_bytes!("../../../ledger/src/verifier/fixtures/mainnet-551267-1.bin");
+    let work = v2::TransactionSnarkWorkTStableV2::binprot_read(&mut bytes.as_slice()).unwrap();
+    match work.proofs {
+        v2::TransactionSnarkWorkTStableV2Proofs::One(proof) => proof,
+        v2::TransactionSnarkWorkTStableV2Proofs::Two((proof, _)) => proof,
+    }
+}
+
 /// A done base job, as a scan state holds one once its proof is in: a fee
 /// transfer of `fee` to `receiver`, in the block of `state`. The scan state
 /// hash leaves done jobs out, and a staged ledger rebuild applies their
@@ -97,13 +107,9 @@ pub fn done_fee_transfer(
     };
     use mina_curves::pasta::Fp;
 
-    let bytes = include_bytes!("../../../ledger/src/verifier/fixtures/mainnet-551267-1.bin");
-    let work = v2::TransactionSnarkWorkTStableV2::binprot_read(&mut bytes.as_slice()).unwrap();
-    let proof = match &work.proofs {
-        v2::TransactionSnarkWorkTStableV2Proofs::One(proof) => proof,
-        v2::TransactionSnarkWorkTStableV2Proofs::Two((proof, _)) => proof,
-    };
-    let statement = LedgerProof::try_from(proof).unwrap().statement();
+    let statement = LedgerProof::try_from(&captured_proof())
+        .unwrap()
+        .statement();
     let transfer = SingleFeeTransfer::create(
         receiver.public_key.clone(),
         Fee::from_u64(fee),
@@ -139,15 +145,63 @@ pub fn done_fee_transfer(
     )
 }
 
-/// The leaves of a scan state tree in its wire form.
-pub fn leaves_mut(
+/// Fills the leaves of a scan state tree with `base_jobs`, and completes the
+/// first `completed` of all the tree's jobs, in the order updates do them: a
+/// tree has no completed job before its last leaf is filled. Each completed
+/// job makes `proof`, and the merge jobs have sequence number `seq_no`.
+pub fn fill_tree(
     tree: &mut v2::TransactionSnarkScanStateStableV2ScanStateTreesA,
-) -> &mut Vec<v2::TransactionSnarkScanStateStableV2TreesABase> {
-    match tree {
-        v2::TransactionSnarkScanStateStableV2ScanStateTreesA::Leaf(leaves) => leaves,
-        v2::TransactionSnarkScanStateStableV2ScanStateTreesA::Node { sub_tree, .. } => {
-            leaves_mut(sub_tree)
+    base_jobs: Vec<v2::TransactionSnarkScanStateStableV2TreesABase>,
+    completed: usize,
+    proof: &v2::LedgerProofProdStableV2,
+    seq_no: u64,
+) {
+    use v2::{
+        ParallelScanJobStatusStableV1 as Status,
+        TransactionSnarkScanStateStableV2ScanStateTreesA as Tree,
+        TransactionSnarkScanStateStableV2ScanStateTreesABaseT1 as BaseJob,
+        TransactionSnarkScanStateStableV2ScanStateTreesAMergeT1 as MergeJob,
+        TransactionSnarkScanStateStableV2ScanStateTreesAMergeT1Full as Merge,
+    };
+
+    let status = |is_done| if is_done { Status::Done } else { Status::Todo };
+    let mut levels = Vec::new();
+    let mut level = tree;
+    while let Tree::Node {
+        value, sub_tree, ..
+    } = level
+    {
+        levels.push(value);
+        level = &mut **sub_tree;
+    }
+    let Tree::Leaf(leaves) = level else {
+        unreachable!()
+    };
+    assert_eq!(leaves.len(), base_jobs.len());
+    *leaves = base_jobs;
+    for (index, (_, job)) in leaves.iter_mut().enumerate() {
+        let BaseJob::Full(job) = job else {
+            panic!("a full tree has no empty leaf")
+        };
+        job.status = status(index < completed);
+    }
+    let mut proofs = completed.min(leaves.len());
+    let mut completed = completed - proofs;
+    for level in levels.into_iter().rev() {
+        for (index, (_, job)) in level.iter_mut().enumerate() {
+            *job = match proofs.saturating_sub(2 * index) {
+                0 => MergeJob::Empty,
+                1 => MergeJob::Part(Box::new(proof.clone())),
+                _ => MergeJob::Full(Box::new(Merge {
+                    left: proof.clone(),
+                    right: proof.clone(),
+                    seq_no: v2::ParallelScanSequenceNumberStableV1(seq_no.into()),
+                    status: status(index < completed),
+                })),
+            };
         }
+        proofs = completed.min(level.len());
+        completed -= proofs;
     }
 }
 

@@ -45,14 +45,14 @@ pub enum SnarkBlockVerifyStatus {
     Init {
         time: redux::Timestamp,
         block: VerifiableBlockWithHash,
-        on_success: redux::Callback<BlockHash>,
-        on_error: redux::Callback<(BlockHash, SnarkBlockVerifyError)>,
+        on_success: redux::Callback<(BlockHash, SnarkBlockVerifyId)>,
+        on_error: redux::Callback<(BlockHash, SnarkBlockVerifyId, SnarkBlockVerifyError)>,
     },
     Pending {
         time: redux::Timestamp,
         block: VerifiableBlockWithHash,
-        on_success: redux::Callback<BlockHash>,
-        on_error: redux::Callback<(BlockHash, SnarkBlockVerifyError)>,
+        on_success: redux::Callback<(BlockHash, SnarkBlockVerifyId)>,
+        on_error: redux::Callback<(BlockHash, SnarkBlockVerifyId, SnarkBlockVerifyError)>,
     },
     Error {
         time: redux::Timestamp,

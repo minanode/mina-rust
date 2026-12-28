@@ -1,6 +1,7 @@
 use ledger::Account;
 use mina_core::snark::Snark;
 use mina_p2p_messages::v2;
+use mina_signer::CompressedPubKey;
 use serde::{Deserialize, Serialize};
 
 use crate::p2p::PeerId;
@@ -28,11 +29,7 @@ pub enum ProverAccount {
 impl ProverAccount {
     pub fn from_account(account: Option<&Account>) -> Self {
         account.map_or(Self::Missing, |account| Self::Present {
-            // None_given satisfies only Auth_required.None. This also fails
-            // closed for the legacy Both variant rather than invoking its
-            // unimplemented general permission evaluator.
-            can_receive: matches!(account.permissions.access, ledger::AuthRequired::None)
-                && matches!(account.permissions.receive, ledger::AuthRequired::None),
+            can_receive: account.permissions.can_receive_fees(),
         })
     }
 }
@@ -42,6 +39,7 @@ pub enum AdmissionError {
     InsufficientFee,
     ProverCannotReceive,
     WorkNotReferenced,
+    InvalidProverKey,
     NoFrontier,
     AccountUnavailable,
     NotCheaper,
@@ -61,6 +59,16 @@ pub fn check_prover(
         ProverAccount::Present { can_receive: false } => Err(AdmissionError::ProverCannotReceive),
         _ => Ok(()),
     }
+}
+
+/// A block that pays a fee to a key that is no curve point is refused.
+/// OCaml: <https://github.com/MinaProtocol/mina/blob/c9e2eac5344da621828c1e96c074b8bdce665b51/src/lib/network_pool/snark_pool.ml#L434-L446>
+pub fn check_prover_key(prover: &v2::NonZeroCurvePoint) -> Result<(), AdmissionError> {
+    CompressedPubKey::try_from(prover)
+        .ok()
+        .and_then(|key| ledger::decompress_pk(&key))
+        .map(|_| ())
+        .ok_or(AdmissionError::InvalidProverKey)
 }
 
 /// The ledger worker looks up only the default-token account in this exact
@@ -96,6 +104,8 @@ pub struct AdmissionStats {
     pub insufficient_fee: u64,
     pub prover_cannot_receive: u64,
     pub work_not_referenced: u64,
+    #[serde(default)]
+    pub invalid_prover_key: u64,
     pub no_frontier: u64,
     pub account_unavailable: u64,
     pub not_cheaper: u64,
@@ -127,6 +137,7 @@ impl AdmissionStats {
                 AdmissionError::InsufficientFee => &mut self.insufficient_fee,
                 AdmissionError::ProverCannotReceive => &mut self.prover_cannot_receive,
                 AdmissionError::WorkNotReferenced => &mut self.work_not_referenced,
+                AdmissionError::InvalidProverKey => &mut self.invalid_prover_key,
                 AdmissionError::NoFrontier => &mut self.no_frontier,
                 AdmissionError::AccountUnavailable => &mut self.account_unavailable,
                 AdmissionError::NotCheaper => &mut self.not_cheaper,

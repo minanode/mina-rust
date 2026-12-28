@@ -387,8 +387,12 @@ impl SignedAmountInterface for Signed<Amount> {
     fn is_neg(&self) -> Self::Bool {
         self.is_neg()
     }
+    /// Both zeros are equal here, unlike with `==`. An account update may
+    /// carry a negative zero.
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/currency/currency.ml#L420-L426>
     fn equal(&self, other: &Self, _w: &mut Self::W) -> Self::Bool {
-        (self == other)
+        (self.is_zero() && other.is_zero()) || self == other
     }
     fn is_non_neg(&self) -> Self::Bool {
         self.is_non_neg()

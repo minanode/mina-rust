@@ -155,11 +155,15 @@ where
         Some(Self::create(magnitude, sgn))
     }
 
+    /// The result is never a negative zero, even when the magnitudes wrap to
+    /// zero.
+    ///
+    /// OCaml: <https://github.com/MinaProtocol/mina/blob/84b8d96954b218f372b93f65a071abf528e6bb61/src/lib/currency/currency.ml#L491-L506>
     pub fn add_flagged(&self, rhs: Self) -> (Self, bool) {
         match (self.sgn, rhs.sgn) {
             (Sgn::Neg, sgn @ Sgn::Neg) | (Sgn::Pos, sgn @ Sgn::Pos) => {
                 let (magnitude, overflow) = self.magnitude.add_flagged(&rhs.magnitude);
-                (Self { magnitude, sgn }, overflow)
+                (Self::create(magnitude, sgn), overflow)
             }
             (Sgn::Pos, Sgn::Neg) | (Sgn::Neg, Sgn::Pos) => {
                 let sgn = match self.magnitude.cmp(&rhs.magnitude) {

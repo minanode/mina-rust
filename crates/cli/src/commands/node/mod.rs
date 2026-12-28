@@ -2560,7 +2560,7 @@ mod tests {
     }
 
     /// `--proposed-protocol-version` defaults to the proposal built into
-    /// OCaml 4.0.5, 4.0.1, and takes a version as OCaml's flag does. A
+    /// OCaml 4.0.6, and takes a version as OCaml's flag does. A
     /// version peers reject (transaction version 0), one an archive can't
     /// store or one OCaml can't read stops the node at startup. Its variable is
     /// MINA_PROPOSED_PROTOCOL_VERSION.
@@ -2577,7 +2577,7 @@ mod tests {
         };
         assert_eq!(
             parse(&[]).unwrap().proposed_protocol_version,
-            version(4, 0, 1)
+            version(4, 0, 6)
         );
         for (value, expected) in [
             ("4.0.2", version(4, 0, 2)),
@@ -2625,7 +2625,7 @@ mod tests {
             .iter()
             .map(|value| value.to_str().unwrap())
             .collect();
-        assert_eq!(defaults, ["4.0.1"], "the help shows the default");
+        assert_eq!(defaults, ["4.0.6"], "the help shows the default");
     }
 
     /// SW-rand: the worker picks jobs at random unless told `seq`, as

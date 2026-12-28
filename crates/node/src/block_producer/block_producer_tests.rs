@@ -349,7 +349,7 @@ fn proving(genesis: &Genesis, now: Timestamp, slot: u32) -> BlockProducerCurrent
     }
 }
 
-/// A produced block proposes 4.0.1, as OCaml 4.0.5's blocks do: in the block
+/// A produced block proposes 4.0.6, as OCaml 4.0.6's blocks do: in the block
 /// that is proved and in its gossiped bytes. The state hash and the peers'
 /// header checks are the ones of a block that proposes nothing. An operator's
 /// proposal takes its place, and a proposal an archive can't store builds no
@@ -367,7 +367,7 @@ fn a_produced_block_proposes_the_built_in_version() {
     let version = &PROPOSED_PROTOCOL_VERSION;
     assert_eq!(
         (*version.transaction, *version.network, *version.patch),
-        (4, 0, 1)
+        (4, 0, 6)
     );
     let genesis = genesis();
     let slot = 3;

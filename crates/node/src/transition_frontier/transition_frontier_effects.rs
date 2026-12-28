@@ -1450,10 +1450,14 @@ fn synced_effects<S: crate::Service>(
     }
     // TODO this should be handled by a callback
     // If this get dispatched, we received block from libp2p.
-    if !store.dispatch(P2pNetworkPubsubAction::BroadcastValidatedMessage {
-        message_id: crate::p2p::BroadcastMessageId::BlockHash {
-            hash: best_tip.hash().clone(),
-        },
+    let message_id = store.state().p2p.ready().and_then(|p2p| {
+        let mcache = &p2p.network.scheduler.broadcast_state.mcache;
+        mcache.block_message_id(best_tip.hash(), best_tip.header())
+    });
+    if !message_id.is_some_and(|message_id| {
+        store.dispatch(P2pNetworkPubsubAction::BroadcastValidatedMessage {
+            message_id: crate::p2p::BroadcastMessageId::MessageId { message_id },
+        })
     }) {
         // Otherwise, if the block came from a WebRTC peer and from no libp2p
         // peer, inject it in libp2p. Its enabling condition checks that, so a
@@ -1489,7 +1493,9 @@ fn synced_effects<S: crate::Service>(
     }
 
     let best_tip_hash = best_tip.merkle_root_hash().clone();
-    store.dispatch(TransitionFrontierCandidateAction::Prune);
+    store.dispatch(TransitionFrontierCandidateAction::Prune {
+        best_tip: best_tip.block.clone(),
+    });
     store.dispatch(TransactionPoolAction::BestTipChanged {
         best_tip_hash,
         diff: chain_diff,

@@ -221,6 +221,8 @@ mod tests {
         assert_eq!(&header.delta_block_chain_proof.0, genesis_hash);
         assert!(header.delta_block_chain_proof.1.is_empty());
         assert_eq!(block.body().staged_ledger_diff, empty_block_body());
+        // A peer's best tip may have it as its root.
+        crate::transition_frontier::block_contents::validate_block_contents(&block.block).unwrap();
     }
 
     #[test]

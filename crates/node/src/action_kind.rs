@@ -749,6 +749,7 @@ pub enum ActionKind {
     TransitionFrontierSynced,
     TransitionFrontierVerificationRecorded,
     TransitionFrontierCandidateBlockChainProofUpdate,
+    TransitionFrontierCandidateBlockChainRootInvalid,
     TransitionFrontierCandidateBlockPrevalidateError,
     TransitionFrontierCandidateBlockPrevalidateSuccess,
     TransitionFrontierCandidateBlockReceived,
@@ -886,7 +887,7 @@ pub enum ActionKind {
 }
 
 impl ActionKind {
-    pub const COUNT: u16 = 755;
+    pub const COUNT: u16 = 756;
 }
 
 impl std::fmt::Display for ActionKind {
@@ -1749,6 +1750,9 @@ impl ActionKindGet for TransitionFrontierCandidateAction {
             Self::BlockChainProofUpdate { .. } => {
                 ActionKind::TransitionFrontierCandidateBlockChainProofUpdate
             }
+            Self::BlockChainRootInvalid { .. } => {
+                ActionKind::TransitionFrontierCandidateBlockChainRootInvalid
+            }
             Self::BlockSnarkVerifyPending { .. } => {
                 ActionKind::TransitionFrontierCandidateBlockSnarkVerifyPending
             }
@@ -1767,7 +1771,7 @@ impl ActionKindGet for TransitionFrontierCandidateAction {
             Self::ChainProofPeerQueryInit { .. } => {
                 ActionKind::TransitionFrontierCandidateChainProofPeerQueryInit
             }
-            Self::Prune => ActionKind::TransitionFrontierCandidatePrune,
+            Self::Prune { .. } => ActionKind::TransitionFrontierCandidatePrune,
         }
     }
 }

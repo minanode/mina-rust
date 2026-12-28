@@ -368,7 +368,7 @@ pub struct TransitionFrontierPrefetchState {
     >,
     pub blocks_ready: BTreeMap<StateHash, ArcBlockWithHash>,
     pub block_peer_last_sent: BTreeMap<crate::p2p::PeerId, redux::Timestamp>,
-    /// Exact wire blocks whose `validate_body_reference` already succeeded on
+    /// Exact wire blocks whose `validate_block_contents` already succeeded on
     /// P2P receive. Stored as `Weak` pointers so a different block object with
     /// the same protocol-state hash cannot inherit a prior body check.
     pub validated_body_blocks:
@@ -759,10 +759,9 @@ impl TransitionFrontierState {
             let window_ms = k.saturating_mul(
                 mina_core::constants::constraint_constants().block_window_duration_ms,
             );
-            (
-                tip.is_genesis(),
-                tip.timestamp() + std::time::Duration::from_millis(window_ms),
-            )
+            let window_ns = window_ms.saturating_mul(1_000_000);
+            let end = u64::from(tip.timestamp()).saturating_add(window_ns);
+            (tip.is_genesis(), redux::Timestamp::new(end))
         });
         bootstrapping(
             best_tip,
